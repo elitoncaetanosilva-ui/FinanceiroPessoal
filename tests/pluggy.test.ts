@@ -3,7 +3,7 @@ import { setup, account, card, inTx, type TestEnv } from './helpers';
 import { itauExtrato } from './fixtures';
 import { batchRows, commitBatch, createBatch, getBatch, setRowDecision } from '@/server/import/pipeline';
 import { pluggyDate, toCanonical } from '@/server/import/importers/pluggy';
-import { PluggyClient, type PluggyAccount, type PluggyBill, type PluggyTransaction } from '@/server/openfinance/pluggy-client';
+import { PluggyClient, cursorFrom, type PluggyAccount, type PluggyBill, type PluggyTransaction } from '@/server/openfinance/pluggy-client';
 import { applyUpdates, fetchItem, fetchUpdates, linkAccount, listItems, saveItem } from '@/server/openfinance/sync';
 import { accountBalances } from '@/server/domain/balances';
 
@@ -31,12 +31,20 @@ function fakePluggy() {
     if (u.pathname === `/items/${ITEM}`) return json({ id: ITEM, status: 'UPDATED', connector: { id: 201, name: 'Itaú' } });
     if (u.pathname === '/accounts') return json({ results: state.accounts });
     if (u.pathname === '/bills') return json({ results: state.bills.get(u.searchParams.get('accountId')!) ?? [] });
-    if (u.pathname === '/transactions') {
-      const from = u.searchParams.get('from')!, to = u.searchParams.get('to') ?? '9999';
-      const all = (state.txs.get(u.searchParams.get('accountId')!) ?? []).filter(t => t.date.slice(0, 10) >= from && t.date.slice(0, 10) <= to);
-      const size = Number(u.searchParams.get('pageSize')), page = Number(u.searchParams.get('page'));
-      const size2 = Math.min(size, 2);   // páginas pequenas para exercitar a paginação
-      return json({ total: all.length, totalPages: Math.ceil(all.length / size2) || 0, page, results: all.slice((page - 1) * size2, page * size2) });
+    if (u.pathname === '/transactions') return json({ message: 'Use GET /v2/transactions with cursor pagination instead.' }, 410);
+    if (u.pathname === '/v2/transactions') {
+      const allowed = new Set(['accountId', 'dateFrom', 'dateTo', 'after']);
+      if ([...u.searchParams.keys()].some(k => !allowed.has(k))) return json({ message: 'unknown query param' }, 400);
+      // o cursor carrega o filtro original, como no Pluggy
+      const cur = u.searchParams.get('after') ? JSON.parse(Buffer.from(u.searchParams.get('after')!, 'base64url').toString()) : null;
+      const accountId = u.searchParams.get('accountId')!;
+      const from = cur?.from ?? u.searchParams.get('dateFrom'), to = cur?.to ?? u.searchParams.get('dateTo') ?? '9999';
+      const offset = cur?.offset ?? 0;
+      const all = (state.txs.get(accountId) ?? []).filter(t => t.date.slice(0, 10) >= from && t.date.slice(0, 10) <= to);
+      const size = 2;   // páginas pequenas para exercitar o cursor
+      const more = offset + size < all.length;
+      const after = Buffer.from(JSON.stringify({ from, to, offset: offset + size })).toString('base64url');
+      return json({ results: all.slice(offset, offset + size), next: more ? `accountId=${accountId}&after=${after}` : null });
     }
     return json({}, 404);
   };
@@ -54,6 +62,13 @@ const count = async (env: TestEnv, where = 'true', params: unknown[] = []) =>
   (await env.db.query<{ n: number }>(`select count(*)::int as n from movements where deleted_at is null and ${where}`, params))[0].n;
 
 describe('Pluggy — conversões', () => {
+  it('cursor: extrai o after do next (query string, URL ou cursor puro)', () => {
+    expect(cursorFrom('accountId=a&after=abc%3D')).toBe('abc=');
+    expect(cursorFrom('?accountId=a&after=xyz')).toBe('xyz');
+    expect(cursorFrom('https://api.pluggy.ai/v2/transactions?accountId=a&after=k1')).toBe('k1');
+    expect(cursorFrom('k2')).toBe('k2');
+    expect(cursorFrom(null)).toBeUndefined();
+  });
   it('datas: meia-noite UTC é data pura; outros horários viram o dia em São Paulo', () => {
     expect(pluggyDate('2026-09-01T00:00:00.000Z')).toBe('2026-09-01');
     expect(pluggyDate('2026-09-01T03:00:00.000Z')).toBe('2026-09-01');
@@ -125,7 +140,8 @@ describe('Pluggy — sincronização', () => {
     expect(r.batches).toHaveLength(3);
     expect(r.newRows).toBe(4 + 2 + 2);            // a pendente (c5) fica para depois
     expect(api.state.authCalls).toBe(1);          // reaproveita a apiKey
-    expect(api.state.calls.filter(c => c.includes('/transactions')).length).toBeGreaterThan(2);   // paginou
+    expect(api.state.calls.filter(c => c.includes('/v2/transactions') && c.includes('after=')).length).toBeGreaterThan(0);   // seguiu o cursor
+    expect(api.state.calls.some(c => c.includes('GET /transactions'))).toBe(false);                 // endpoint antigo (410) não é usado
 
     const batches = await Promise.all(r.batches.map(id => getBatch(env.ctx, id)));
     const contaB = batches.find(b => b.account_id === acc)!;
