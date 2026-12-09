@@ -42,4 +42,6 @@ export interface Importer {
   /** Chave da parcela k de uma compra parcelada (para gerar as previstas já com a chave que o próximo arquivo terá). */
   installmentKey?(row: CanonicalRow, k: number): string;
   groupKey?(row: CanonicalRow): string;
+  /** Fonte incremental (API): cada lote traz só parte da fatura — não acusar linhas "sumidas". */
+  partial?: boolean;
 }

@@ -14,6 +14,7 @@ PostgreSQL (Neon em produção; PGlite — Postgres em WASM — em desenvolvimen
 | `0001_init.sql` | Modelo completo, índices, trigger do rateio |
 | `0002_import_rows.sql` | Campos de trabalho da revisão de importação e do desfazer |
 | `0003_budget_negative.sql` | Orçamento pode ser negativo (como na planilha) |
+| `0004_open_finance.sql` | Conexões do Pluggy (`of_items`) e contas do banco ligadas a contas/cartões (`of_accounts`) |
 
 ## Seed
 
@@ -42,6 +43,7 @@ regras de classificação do sistema.
 | `balance_checkpoints` | Saldos informados pelo banco | Único por conta+data |
 | `audit_events` | Histórico de alterações | Campo, valor anterior, novo, data/hora, contexto |
 | `people` | Pessoa/Responsável (futuro) | — |
+| `of_items`, `of_accounts` | Open Finance (Pluggy): conexões e contas do banco → conta/cartão do app | Único por usuário+item / usuário+conta externa; conta só liga a conta, cartão a cartão; sem credenciais no banco |
 
 Relacionamentos principais:
 

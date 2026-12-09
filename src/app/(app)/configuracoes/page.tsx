@@ -22,6 +22,11 @@ export default async function Configuracoes() {
         <Link href="/configuracoes/planilha" className="text-primary">Sincronizar planilha ›</Link>
       </Card>
       <Card>
+        <CardTitle>Open Finance (Pluggy)</CardTitle>
+        <p className="mb-3 text-sm text-muted">Conecte seus bancos e traga os lançamentos sem baixar arquivos, com a mesma revisão e deduplicação das importações.</p>
+        <Link href="/configuracoes/open-finance" className="text-primary">Conexões bancárias ›</Link>
+      </Card>
+      <Card>
         <CardTitle>Seus dados</CardTitle>
         <p className="mb-3 text-sm text-muted">Exporte tudo a qualquer momento: você nunca fica preso ao app.</p>
         <div className="flex flex-wrap gap-2">

@@ -55,8 +55,8 @@ As mesmas rotinas também rodam ao abrir o dashboard/cartões/orçamento, então
 
 ## Evolução prevista (a arquitetura já comporta)
 
-- **Open Finance / APIs bancárias**: um conector que produz `CanonicalRow` entra no mesmo pipeline (dedup, classificação, revisão) —
-  `movements.source` já aceita `OPEN_FINANCE` e `external_id` guarda o id da transação.
+- **Open Finance**: implementado via Pluggy (`src/server/openfinance/`, docs/IMPORTACAO.md): o conector produz `CanonicalRow` e entra no
+  mesmo pipeline (dedup, classificação, revisão); `external_id` guarda o id da transação. Outros agregadores entram do mesmo jeito.
 - **Pessoa/Responsável**: tabela `people` e `movement_splits.person_id` já existem (sem tela na V1).
 - **OCR de comprovantes, notificações de vencimento, 2FA/passkeys**: sem impacto no modelo.
 
