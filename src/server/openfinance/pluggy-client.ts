@@ -5,7 +5,7 @@
  *   GET  /items/{id}                     → item (conector, status)
  *   PATCH /items/{id}                    → pede ao Pluggy para buscar dados novos no banco
  *   GET  /accounts?itemId=               → contas (BANK) e cartões (CREDIT)
- *   GET  /transactions?accountId=&from=&to=&page=&pageSize=  → transações paginadas
+ *   GET  /v2/transactions?accountId=&dateFrom=&dateTo=  → transações, paginadas por cursor (next/after)
  *   GET  /bills?accountId=               → faturas fechadas do cartão (vencimento, total)
  *
  * Credenciais: PLUGGY_CLIENT_ID / PLUGGY_CLIENT_SECRET (variáveis de ambiente; nunca no banco nem no git).
@@ -86,7 +86,10 @@ export class PluggyClient {
       body: method === 'PATCH' ? '{}' : undefined,
     });
     if (r.status === 404) throw new DomainError('Não encontrado no Pluggy (confira o id do item).');
-    if (!r.ok) throw new DomainError(`Erro do Pluggy (HTTP ${r.status}) em ${path.split('?')[0]}.`);
+    if (!r.ok) {
+      const why = await r.json().then((b: { message?: string }) => b?.message, () => null).catch(() => null);
+      throw new DomainError(`Erro do Pluggy (HTTP ${r.status}) em ${path.split('?')[0]}${why ? `: ${String(why).slice(0, 200)}` : '.'}`);
+    }
     return r.json() as Promise<T>;
   }
 
@@ -105,17 +108,34 @@ export class PluggyClient {
     } catch { return []; }   // nem todo conector oferece faturas: o app calcula pelo ciclo do cartão
   }
 
-  /** Todas as transações da conta no período (YYYY-MM-DD), seguindo a paginação. */
+  /**
+   * Todas as transações da conta no período (YYYY-MM-DD), seguindo o cursor.
+   * `GET /v2/transactions?accountId&dateFrom&dateTo` → `{ results, next }`; `next` é uma query string
+   * (ex.: `accountId=…&after=…`) ou null na última página. A listagem por página (`GET /transactions`) foi
+   * desligada pelo Pluggy (HTTP 410) e a API v2 recusa parâmetros desconhecidos (page, pageSize, from, to).
+   */
   async listTransactions(accountId: string, from: string, to?: string): Promise<PluggyTransaction[]> {
     const out: PluggyTransaction[] = [];
-    for (let page = 1; page <= 200; page++) {
-      const j = await this.call<{ results: PluggyTransaction[]; totalPages?: number; page?: number }>(
-        'GET', '/transactions', { accountId, from, to, page, pageSize: 500 });
+    const seen = new Set<string>();
+    let after: string | undefined;
+    for (let i = 0; i < 500; i++) {
+      const j = await this.call<{ results?: PluggyTransaction[]; next?: string | null }>(
+        'GET', '/v2/transactions', after ? { accountId, after } : { accountId, dateFrom: from, dateTo: to });
       out.push(...(j.results ?? []));
-      if (!j.results?.length || !j.totalPages || page >= j.totalPages) break;
+      after = cursorFrom(j.next);
+      if (!after || seen.has(after) || !j.results?.length) break;
+      seen.add(after);
     }
     return out;
   }
+}
+
+/** Extrai o cursor `after` do `next` do Pluggy (query string, URL ou, por garantia, o cursor puro). */
+export function cursorFrom(next: string | null | undefined): string | undefined {
+  if (!next) return undefined;
+  if (!next.includes('=')) return next;
+  const q = next.includes('?') ? next.slice(next.indexOf('?') + 1) : next;
+  return new URLSearchParams(q).get('after') ?? undefined;
 }
 
 export function pluggyConfigured() {

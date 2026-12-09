@@ -125,7 +125,7 @@ cartão; senão, à mão) com a data inicial → **Sincronizar** → lotes em re
 - Lotes do Pluggy são incrementais (`Importer.partial`): não acusam "linhas que sumiram" da fatura.
 - **Rotina diária**: com o Pluggy configurado, o cron sincroniza todas as conexões (lotes esperam revisão) e pede ao Pluggy dados novos
   (`PATCH /items/{id}`) para a próxima rodada. Na tela, "Pedir atualização ao banco" faz o mesmo.
-- Endpoints usados (`pluggy-client.ts`): `POST /auth`, `GET/PATCH /items/{id}`, `GET /accounts?itemId`, `GET /transactions?accountId&from&to&page&pageSize`,
+- Endpoints usados (`pluggy-client.ts`): `POST /auth`, `GET/PATCH /items/{id}`, `GET /accounts?itemId`, `GET /v2/transactions?accountId&dateFrom&dateTo` (cursor: `next` → `after`; o antigo `GET /transactions` responde 410),
   `GET /bills?accountId`. Base em `PLUGGY_BASE_URL` (opcional, para testes).
 
 ## Migração da planilha CAIXA 2026
