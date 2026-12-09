@@ -65,16 +65,27 @@ export async function createBatch(ctx: Ctx, file: InputFile): Promise<string> {
   try { parsed = imp.parse(file); } catch (e) { throw new DomainError(`Não consegui ler o arquivo: ${(e as Error).message}`); }
   if (!parsed.rows.length) throw new DomainError('Nenhum lançamento encontrado no arquivo.');
   const sha = createHash('sha256').update(file.bytes).digest('hex');
+  return createBatchFromParsed(ctx, parsed, { name: file.name, sha256: sha, size: file.bytes.length });
+}
+
+/**
+ * Cria o lote (prévia) a partir de linhas já lidas — de um arquivo ou de uma fonte por API (Open Finance).
+ * `holder` fixa a conta/cartão quando a fonte já sabe (conta do Pluggy ligada a uma conta do app).
+ */
+export async function createBatchFromParsed(ctx: Ctx, parsed: ParsedFile, src: { name: string; sha256: string; size: number },
+  holder?: { accountId?: string | null; cardId?: string | null }): Promise<string> {
+  const imp = importerById(parsed.importerId);
+  if (!imp) throw new Error('Importador desconhecido: ' + parsed.importerId);
   const { rows, ...meta } = parsed;
   const identify = await identifyHolder(ctx, parsed);
-  const accountId = parsed.kind === 'ACCOUNT' && identify.accountMatches.length === 1 ? identify.accountMatches[0] : null;
-  const cardId = parsed.kind === 'CARD' && identify.cardMatches.length === 1 ? identify.cardMatches[0] : null;
+  const accountId = holder ? holder.accountId ?? null : parsed.kind === 'ACCOUNT' && identify.accountMatches.length === 1 ? identify.accountMatches[0] : null;
+  const cardId = holder ? holder.cardId ?? null : parsed.kind === 'CARD' && identify.cardMatches.length === 1 ? identify.cardMatches[0] : null;
   const info: BatchInfo = { parsed: meta, identify };
   const b = await ctx.q.query<{ id: string }>(
     `insert into import_batches(user_id, file_name, file_sha256, file_size, importer_id, institution_name, account_id, card_id,
        statement_due_date, period_start, period_end, info)
      values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) returning id`,
-    [ctx.userId, file.name.slice(0, 200), sha, file.bytes.length, imp.id, parsed.institution, accountId, cardId,
+    [ctx.userId, src.name.slice(0, 200), src.sha256, src.size, imp.id, parsed.institution, accountId, cardId,
       parsed.card?.dueDate ?? null, parsed.period.start, parsed.period.end, JSON.stringify(info)],
   );
   const batchId = b[0].id;
@@ -257,7 +268,7 @@ export async function prepareBatch(ctx: Ctx, batchId: string) {
 
   // D5: linhas que estavam numa importação anterior da mesma fatura e sumiram (estorno/alteração do banco)
   const info: BatchInfo = b.info;
-  if (statementId && b.card_id) {
+  if (statementId && b.card_id && !imp.partial) {
     const keys = [...seq.keys()];
     const prev = await ctx.q.query<{ id: string; description: string; amount_cents: number; date: ISODate; dedup_key: string }>(
       `select id, description, amount_cents, date, dedup_key from movements where statement_id=$1 and deleted_at is null and source='IMPORT'

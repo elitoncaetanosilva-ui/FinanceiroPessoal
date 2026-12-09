@@ -22,6 +22,7 @@ Testes: `npm test` (Vitest + PGlite), `npm run typecheck`, `npx tsx tests/e2e/fl
 | `MIGRATE_ON_BUILD` | Vercel: `1` (production e preview) | Aplica as migrations durante o build. Só neste projeto. |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `ADMIN_NAME` | Vercel | Cria o primeiro usuário se ainda não houver nenhum. Depois de trocar a senha no app, `ADMIN_PASSWORD` pode ser apagada. |
 | `CRON_SECRET` | Vercel | Autentica o cron diário (`Authorization: Bearer …`). |
+| `PLUGGY_CLIENT_ID`, `PLUGGY_CLIENT_SECRET` | Vercel (opcional) | Open Finance via Pluggy (Configurações → Open Finance). Sem elas, a tela só mostra como configurar. |
 | `PGLITE_DIR` | Local (opcional) | Pasta do banco local ou `memory`. |
 | `PG_POOL_MAX` | Opcional | Conexões por instância (padrão 5). |
 | `RESET_PASSWORD_EMAIL`, `RESET_PASSWORD` | Vercel (pontual) | Redefine a senha no próximo build e encerra as sessões. Apague depois. |

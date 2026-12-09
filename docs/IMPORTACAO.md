@@ -82,6 +82,7 @@ e classifica na hora os pendentes que contêm o trecho.
 | `nubank-cartao` | Fatura Nubank (.csv `date,title,amount`) | Valores pt-BR com espaço no sinal; "Parcela 2/4" no título; vencimento no nome do arquivo |
 | `nubank-conta` | Extrato NuConta (.csv `Data,Valor,Identificador,Descrição`) | Identificador = id original |
 | `ofx` | OFX 1.x/2.x (qualquer banco: Sicredi, Mercado Pago, BB, Caixa…) | FITID como id; LEDGERBAL como conferência de saldo |
+| `pluggy` | Open Finance via API do Pluggy (sem arquivo) | Ver "Open Finance (Pluggy)" abaixo |
 
 ## Como adicionar um banco/formato
 
@@ -94,6 +95,38 @@ e classifica na hora os pendentes que contêm o trecho.
 3. Crie um gerador sintético em `tests/fixtures.ts` e testes em `tests/import.test.ts` (reimportar = 0 novos; compras iguais no mesmo dia = todas entram).
 
 Nada mais muda: deduplicação, classificação, revisão, vínculos e desfazer são do pipeline.
+
+## Open Finance (Pluggy)
+
+Código: `src/server/openfinance/` (cliente da API e sincronização) e `src/server/import/importers/pluggy.ts` (conversão).
+Tela: Configurações → Open Finance. Testes: `tests/pluggy.test.ts` (API simulada, sem rede).
+
+**Configuração**: `PLUGGY_CLIENT_ID` e `PLUGGY_CLIENT_SECRET` (dashboard.pluggy.ai) como variáveis de ambiente. Para uso pessoal, os bancos
+são conectados no **Meu Pluggy** (Open Finance) e o **Item ID** de cada conexão é informado na tela. Nada de credencial bancária passa pelo app.
+
+**Fluxo**: conexão (item) → contas e cartões do banco → ligação a uma conta/cartão do app (automática pelo número da conta ou final do
+cartão; senão, à mão) com a data inicial → **Sincronizar** → lotes em revisão em Importações → confirmação, como num arquivo.
+
+- A sincronização **não grava movimentos**: monta `ParsedFile` e chama `createBatchFromParsed` — dedup, classificação, revisão, desfazer
+  são os do pipeline. Rede fora da transação (`fetchUpdates` → `applyUpdates` dentro de `writeTx`).
+- Um lote por conta; no cartão, **um por fatura** (`creditCardMetadata.billId` → vencimento em `/bills`; sem fatura = fatura aberta,
+  calculada pelo ciclo do cartão). O total da fatura do Pluggy vira o "total informado".
+- **Sinal**: conta usa o valor do Pluggy (negativo = saída); cartão inverte (Pluggy: positivo = compra). Crédito no cartão com descrição
+  de pagamento ("Pagamento recebido"…) = pagamento de fatura; estornos não.
+- **Datas**: meia-noite UTC = data pura; qualquer outro horário vira o dia em São Paulo.
+- **Só transações POSTED**: pendentes mudam de id/valor e entram quando confirmadas. Com pendentes no período, o saldo do banco não é
+  usado como conferência (não bateria).
+- **Chave**: `pluggy|<id da transação>|1`. Família própria (não `ext:`), para a camada "possível duplicado" achar o mesmo lançamento
+  vindo antes por extrato/fatura/manual — ele é **vinculado**, não duplicado.
+- **Janela**: da data escolhida ao ligar ou, depois do primeiro lote confirmado, da última data confirmada menos 15 dias. Transações já
+  presentes num lote confirmado **ou em revisão** são omitidas — inclusive as marcadas "não importar" (não voltam a cada sincronização).
+  Desfazer o lote permite trazê-las de novo.
+- Parcelas: n/N e data da compra do `creditCardMetadata`; as futuras ficam previstas e são realizadas pela camada "previsto correspondente".
+- Lotes do Pluggy são incrementais (`Importer.partial`): não acusam "linhas que sumiram" da fatura.
+- **Rotina diária**: com o Pluggy configurado, o cron sincroniza todas as conexões (lotes esperam revisão) e pede ao Pluggy dados novos
+  (`PATCH /items/{id}`) para a próxima rodada. Na tela, "Pedir atualização ao banco" faz o mesmo.
+- Endpoints usados (`pluggy-client.ts`): `POST /auth`, `GET/PATCH /items/{id}`, `GET /accounts?itemId`, `GET /transactions?accountId&from&to&page&pageSize`,
+  `GET /bills?accountId`. Base em `PLUGGY_BASE_URL` (opcional, para testes).
 
 ## Migração da planilha CAIXA 2026
 

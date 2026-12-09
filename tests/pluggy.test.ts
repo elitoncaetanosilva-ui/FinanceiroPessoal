@@ -1,0 +1,199 @@
+import { describe, it, expect, beforeAll } from 'vitest';
+import { setup, account, card, inTx, type TestEnv } from './helpers';
+import { itauExtrato } from './fixtures';
+import { batchRows, commitBatch, createBatch, getBatch, setRowDecision } from '@/server/import/pipeline';
+import { pluggyDate, toCanonical } from '@/server/import/importers/pluggy';
+import { PluggyClient, type PluggyAccount, type PluggyBill, type PluggyTransaction } from '@/server/openfinance/pluggy-client';
+import { applyUpdates, fetchItem, fetchUpdates, linkAccount, listItems, saveItem } from '@/server/openfinance/sync';
+import { accountBalances } from '@/server/domain/balances';
+
+const ITEM = '0b2c3d4e-1111-4222-8333-444455556666';
+
+/** API do Pluggy em memória: mesmas rotas e formatos que o cliente usa. */
+function fakePluggy() {
+  const state = {
+    accounts: [] as PluggyAccount[],
+    txs: new Map<string, PluggyTransaction[]>(),
+    bills: new Map<string, PluggyBill[]>(),
+    calls: [] as string[],
+    authCalls: 0,
+  };
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  const f: typeof fetch = async (input, init) => {
+    const u = new URL(String(input));
+    state.calls.push(`${init?.method ?? 'GET'} ${u.pathname}${u.search}`);
+    if (u.pathname === '/auth') {
+      state.authCalls++;
+      const b = JSON.parse(String(init?.body));
+      return b.clientId === 'id' && b.clientSecret === 'secret' ? json({ apiKey: 'k' }) : json({ message: 'unauthorized' }, 401);
+    }
+    if ((init?.headers as Record<string, string>)['X-API-KEY'] !== 'k') return json({}, 403);
+    if (u.pathname === `/items/${ITEM}`) return json({ id: ITEM, status: 'UPDATED', connector: { id: 201, name: 'Itaú' } });
+    if (u.pathname === '/accounts') return json({ results: state.accounts });
+    if (u.pathname === '/bills') return json({ results: state.bills.get(u.searchParams.get('accountId')!) ?? [] });
+    if (u.pathname === '/transactions') {
+      const from = u.searchParams.get('from')!, to = u.searchParams.get('to') ?? '9999';
+      const all = (state.txs.get(u.searchParams.get('accountId')!) ?? []).filter(t => t.date.slice(0, 10) >= from && t.date.slice(0, 10) <= to);
+      const size = Number(u.searchParams.get('pageSize')), page = Number(u.searchParams.get('page'));
+      const size2 = Math.min(size, 2);   // páginas pequenas para exercitar a paginação
+      return json({ total: all.length, totalPages: Math.ceil(all.length / size2) || 0, page, results: all.slice((page - 1) * size2, page * size2) });
+    }
+    return json({}, 404);
+  };
+  return { state, fetch: f, client: new PluggyClient({ clientId: 'id', clientSecret: 'secret', fetch: f }) };
+}
+
+const tx = (id: string, date: string, description: string, amount: number, extra: Partial<PluggyTransaction> = {}): PluggyTransaction =>
+  ({ id, date: `${date}T03:00:00.000Z`, description, amount, status: 'POSTED', type: amount < 0 ? 'DEBIT' : 'CREDIT', ...extra });
+
+async function sync(env: TestEnv, client: PluggyClient, ofItemId: string) {
+  const f = await fetchUpdates(env.ctx, client, ofItemId);
+  return inTx(env, ctx => applyUpdates(ctx, f));
+}
+const count = async (env: TestEnv, where = 'true', params: unknown[] = []) =>
+  (await env.db.query<{ n: number }>(`select count(*)::int as n from movements where deleted_at is null and ${where}`, params))[0].n;
+
+describe('Pluggy — conversões', () => {
+  it('datas: meia-noite UTC é data pura; outros horários viram o dia em São Paulo', () => {
+    expect(pluggyDate('2026-09-01T00:00:00.000Z')).toBe('2026-09-01');
+    expect(pluggyDate('2026-09-01T03:00:00.000Z')).toBe('2026-09-01');
+    expect(pluggyDate('2026-09-02T01:30:00.000Z')).toBe('2026-09-01');   // 22:30 em SP
+    expect(pluggyDate('2026-09-01')).toBe('2026-09-01');
+  });
+  it('sinal: conta mantém; cartão inverte (compra negativa) e reconhece pagamento', () => {
+    expect(toCanonical(tx('a', '2026-09-01', 'PIX', -20.5), 'ACCOUNT', 0).amountCents).toBe(-2050);
+    expect(toCanonical(tx('b', '2026-09-01', 'MERCADO', 99.9), 'CARD', 0).amountCents).toBe(-9990);
+    const pay = toCanonical(tx('c', '2026-09-10', 'Pagamento recebido', -1500), 'CARD', 0);
+    expect(pay.amountCents).toBe(150000);
+    expect(pay.isCardPayment).toBe(true);
+    expect(toCanonical(tx('d', '2026-09-10', 'Estorno LOJA', -30), 'CARD', 0).isCardPayment).toBe(false);
+  });
+});
+
+describe('Pluggy — sincronização', () => {
+  let env: TestEnv; let acc: string; let crd: string; let api: ReturnType<typeof fakePluggy>; let ofItemId: string;
+
+  beforeAll(async () => {
+    env = await setup();
+    acc = await account(env, 'Itaú', 'CHECKING', 100000, '2026-08-31');
+    await env.db.query(`update accounts set number='01234-5' where id=$1`, [acc]);
+    crd = await card(env, 'Itaú Click', 10, 17);
+    api = fakePluggy();
+    api.state.accounts = [
+      { id: 'acc-1', type: 'BANK', subtype: 'CHECKING_ACCOUNT', name: 'Conta Corrente', number: '0001/01234-5', balance: 1000 - 20 - 17 - 17 + 3000 },
+      { id: 'card-1', type: 'CREDIT', subtype: 'CREDIT_CARD', name: 'Itaú Click Visa', number: '1234', balance: 250 },
+    ];
+    api.state.txs.set('acc-1', [
+      tx('t1', '2026-09-01', 'PIX QRS SERRA DIESE01/09', -20),
+      tx('t2', '2026-09-02', 'PAY MINI 02/09', -17),
+      tx('t3', '2026-09-02', 'PAY MINI 02/09', -17),       // compra igual no mesmo dia: entra também
+      tx('t4', '2026-09-03', 'TED 001.3220.TITULAR', 3000),
+    ]);
+    api.state.txs.set('card-1', [
+      tx('c1', '2026-08-05', 'RESTAURANTE BOM', 150, { creditCardMetadata: { billId: 'bill-9' } }),
+      tx('c2', '2026-08-20', 'Pagamento recebido', -150, { creditCardMetadata: { billId: 'bill-9' } }),
+      tx('c3', '2026-09-03', 'FARMACIA', 100),
+      tx('c4', '2026-09-04', 'LOJA X', 300, { creditCardMetadata: { installmentNumber: 1, totalInstallments: 3, purchaseDate: '2026-09-04T03:00:00.000Z' } }),
+      tx('c5', '2026-09-05', 'UBER *TRIP', 25, { status: 'PENDING' }),
+    ]);
+    api.state.bills.set('card-1', [{ id: 'bill-9', dueDate: '2026-09-17T00:00:00.000Z', totalAmount: 150 }]);
+  });
+
+  it('conecta o item e liga sozinho a conta pelo número', async () => {
+    const data = await fetchItem(api.client, ITEM);
+    ofItemId = await inTx(env, ctx => saveItem(ctx, data));
+    const [it] = await listItems(env.ctx);
+    expect(it.connector_name).toBe('Itaú');
+    const conta = it.accounts.find(a => a.external_id === 'acc-1')!;
+    expect(conta.account_id).toBe(acc);
+    expect(conta.sync_from).toBe('2026-09-01');   // sem movimentos: dia seguinte ao saldo inicial
+    const cartao = it.accounts.find(a => a.external_id === 'card-1')!;
+    expect(cartao.card_id).toBeNull();            // final 1234 não cadastrado e cartão sem instituição → fica para ligar à mão
+  });
+
+  it('liga o cartão à mão e escolhe a data inicial', async () => {
+    const [it] = await listItems(env.ctx);
+    const cartao = it.accounts.find(a => a.external_id === 'card-1')!;
+    await inTx(env, ctx => linkAccount(ctx, cartao.id, { cardId: crd }, '2026-08-01'));
+    const conta = it.accounts.find(a => a.external_id === 'acc-1')!;
+    await expect(inTx(env, ctx => linkAccount(ctx, conta.id, { cardId: crd }))).rejects.toThrow(/conta do app/);
+  });
+
+  it('sincroniza: cria lotes em revisão pelo pipeline (conta, fatura fechada, fatura aberta)', async () => {
+    const r = await sync(env, api.client, ofItemId);
+    expect(r.error).toBeUndefined();
+    expect(r.batches).toHaveLength(3);
+    expect(r.newRows).toBe(4 + 2 + 2);            // a pendente (c5) fica para depois
+    expect(api.state.authCalls).toBe(1);          // reaproveita a apiKey
+    expect(api.state.calls.filter(c => c.includes('/transactions')).length).toBeGreaterThan(2);   // paginou
+
+    const batches = await Promise.all(r.batches.map(id => getBatch(env.ctx, id)));
+    const contaB = batches.find(b => b.account_id === acc)!;
+    expect(contaB.importer_id).toBe('pluggy');
+    const rows = await batchRows(env.ctx, contaB.id);
+    expect(rows.map(x => x.dedup_key)).toEqual(['pluggy|t1|1', 'pluggy|t2|1', 'pluggy|t3|1', 'pluggy|t4|1']);
+    expect(rows.find(x => x.description.startsWith('PIX QRS SERRA'))!.category_id).toBeTruthy();   // regra do sistema
+    expect(rows.find(x => x.description.startsWith('TED'))!.category_id).toBeNull();               // entrada genérica → pendente
+
+    const fechada = batches.find(b => b.card_id === crd && b.statement_due_date === '2026-09-17')!;
+    const fr = await batchRows(env.ctx, fechada.id);
+    expect(fr.find(x => x.description === 'Pagamento recebido')!.row_kind).toBe('CARD_PAYMENT');
+    expect(fechada.info.parsed.card?.reportedTotalCents).toBe(15000);
+
+    for (const id of r.batches) await inTx(env, ctx => commitBatch(ctx, id));
+    expect(await count(env, 'account_id=$1', [acc])).toBe(4);
+    expect(await count(env, `card_id=$1 and status='REALIZED' and amount_cents<0`, [crd])).toBe(3);   // restaurante, farmácia, parcela 1
+    expect(await count(env, `card_id=$1 and status='PLANNED'`, [crd])).toBe(2);                     // parcelas 2 e 3 previstas
+    const bal = (await accountBalances(env.ctx)).find(a => a.id === acc)!;
+    expect(bal.balance_cents).toBe(100000 - 2000 - 1700 - 1700 + 300000);
+    expect(bal.checkpoint?.diff).toBe(0);         // saldo do banco confere
+  });
+
+  it('sincronizar de novo não traz nada', async () => {
+    const before = await count(env);
+    const r = await sync(env, api.client, ofItemId);
+    expect(r.batches).toHaveLength(0);
+    expect(await count(env)).toBe(before);
+  });
+
+  it('só as transações novas entram; a pendente entra quando confirmada; "não importar" não volta', async () => {
+    api.state.txs.get('acc-1')!.push(tx('t5', '2026-09-06', 'PADARIA', -12.5), tx('t6', '2026-09-06', 'BANCA', -3));
+    api.state.txs.get('card-1')!.find(t => t.id === 'c5')!.status = 'POSTED';
+    api.state.accounts[0].balance = (api.state.accounts[0].balance ?? 0) - 15.5;
+    const r = await sync(env, api.client, ofItemId);
+    expect(r.newRows).toBe(3);
+    const rows = (await Promise.all(r.batches.map(id => batchRows(env.ctx, id)))).flat();
+    const banca = rows.find(x => x.description === 'BANCA')!;
+    await inTx(env, ctx => setRowDecision(ctx, banca.id, { action: 'SKIP' }));
+    for (const id of r.batches) await inTx(env, ctx => commitBatch(ctx, id));
+    expect(await count(env, `description='BANCA'`)).toBe(0);
+    const again = await sync(env, api.client, ofItemId);
+    expect(again.batches).toHaveLength(0);        // a linha pulada não volta
+  });
+
+  it('o que já veio por arquivo aparece como possível duplicado (vincular), não duplica', async () => {
+    const f = itauExtrato([['10/09/2026', 'SUPERMERCADO ZAFFARI', -80]], 0);
+    const fileBatch = await inTx(env, ctx => createBatch(ctx, { name: 'extrato.xls', bytes: f.bytes }));
+    await env.db.query('update import_batches set account_id=$2 where id=$1', [fileBatch, acc]);
+    const { prepareBatch } = await import('@/server/import/pipeline');
+    await inTx(env, ctx => prepareBatch(ctx, fileBatch));
+    await inTx(env, ctx => commitBatch(ctx, fileBatch));
+    const before = await count(env, 'account_id=$1', [acc]);
+
+    api.state.txs.get('acc-1')!.push(tx('t7', '2026-09-11', 'ZAFFARI SUPERMERCADOS', -80));
+    const r = await sync(env, api.client, ofItemId);
+    const [row] = await batchRows(env.ctx, r.batches[0]);
+    expect(row.status).toBe('POSSIBLE_DUPLICATE');
+    expect(row.action).toBe('LINK');
+    await inTx(env, ctx => commitBatch(ctx, r.batches[0]));
+    expect(await count(env, 'account_id=$1', [acc])).toBe(before);
+  });
+
+  it('erro do Pluggy fica registrado na conexão, sem quebrar', async () => {
+    const client = new PluggyClient({ clientId: 'id', clientSecret: 'errado', fetch: api.fetch });
+    const r = await sync(env, client, ofItemId);
+    expect(r.error).toMatch(/credenciais/);
+    const [it] = await listItems(env.ctx);
+    expect(it.last_error).toMatch(/credenciais/);
+  });
+});

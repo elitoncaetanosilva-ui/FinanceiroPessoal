@@ -24,6 +24,7 @@ export default async function Importacoes() {
           <CardTitle>Formatos reconhecidos</CardTitle>
           <ul className="space-y-1 text-sm">{IMPORTERS.map(i => <li key={i.id}>• {i.label}</li>)}</ul>
           <p className="mt-2 text-xs text-muted">Importar o mesmo arquivo de novo ou arquivos com períodos sobrepostos não duplica lançamentos.</p>
+          <Link href="/configuracoes/open-finance" className="mt-2 inline-block text-sm text-primary">Conectar banco via Open Finance (Pluggy) ›</Link>
         </Card>
       </div>
       <Card className="self-start">
