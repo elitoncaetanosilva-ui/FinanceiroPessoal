@@ -139,7 +139,7 @@ export async function linkAccount(ctx: Ctx, ofAccountId: string, holder: { accou
   }
   if (syncFrom != null && !isISODate(syncFrom)) throw new DomainError('Data inicial inválida.');
   const from = accountId || cardId ? syncFrom ?? await suggestedSyncFrom(ctx, { accountId, cardId }) : null;
-  await ctx.q.query('update of_accounts set account_id=$2, card_id=$3, sync_from=$4, updated_at=now() where id=$1', [ofAccountId, accountId, cardId, from]);
+  await ctx.q.query('update of_accounts set account_id=$2, card_id=$3, sync_from=$4, backfill=$5, updated_at=now() where id=$1', [ofAccountId, accountId, cardId, from, Boolean(accountId || cardId)]);
   await audit(ctx, 'of_account', ofAccountId, 'UPDATE', { field: 'ligada a', old: null, new: accountId ?? cardId ?? 'nenhuma' }, { name: o.name });
 }
 
@@ -153,6 +153,7 @@ export async function removeItem(ctx: Ctx, ofItemId: string) {
 // ---------------------------------------------------------------------
 interface LinkedAccount {
   id: string; external_id: string; name: string; kind: 'ACCOUNT' | 'CARD'; account_id: string | null; card_id: string | null; sync_from: ISODate | null;
+  backfill: boolean;
 }
 
 export interface FetchedAccount { link: LinkedAccount; account: PluggyAccount | null; from: ISODate; transactions: PluggyTransaction[]; bills: PluggyBill[] }
@@ -165,7 +166,7 @@ async function windowStart(ctx: Ctx, l: LinkedAccount): Promise<ISODate> {
     `select max(ir.date) as d from import_rows ir join import_batches b on b.id=ir.batch_id
      where b.user_id=$1 and b.importer_id=$2 and b.status='COMMITTED' and b.${col}=$3`, [ctx.userId, pluggy.id, l.account_id ?? l.card_id]);
   const base = l.sync_from ?? addDays(today(), -DEFAULT_HISTORY_DAYS);
-  if (!r[0]?.d) return base;
+  if (!r[0]?.d || l.backfill) return base;   // histórico completo: primeira vez ou data inicial salva de novo
   const from = addDays(r[0].d, -OVERLAP_DAYS);
   return from > base ? from : base;
 }
@@ -176,7 +177,7 @@ export async function fetchUpdates(ctx: Ctx, client: PluggyClient, ofItemId: str
     'select id, item_id, connector_name from of_items where id=$1 and user_id=$2', [ofItemId, ctx.userId]))[0];
   if (!it) throw new DomainError('Conexão não encontrada.');
   const links = await ctx.q.query<LinkedAccount>(
-    `select id, external_id, name, kind, account_id, card_id, sync_from from of_accounts
+    `select id, external_id, name, kind, account_id, card_id, sync_from, backfill from of_accounts
      where of_item_id=$1 and user_id=$2 and (account_id is not null or card_id is not null)`, [ofItemId, ctx.userId]);
   try {
     const item = await client.getItem(it.item_id);
@@ -229,6 +230,7 @@ export async function applyUpdates(ctx: Ctx, f: FetchedUpdates): Promise<SyncRes
     // a conta pode ter sido religada entre a busca e a gravação
     const still = await ctx.q.query(`select 1 from of_accounts where id=$1 and ${col}=$2`, [link.id, holderId]);
     if (!still[0]) continue;
+    if (link.backfill) await ctx.q.query('update of_accounts set backfill=false where id=$1', [link.id]);
     if (a.account) {
       const bal = a.account.balance != null ? Math.round(a.account.balance * 100) * (link.kind === 'CARD' ? -1 : 1) : null;
       await ctx.q.query('update of_accounts set balance_cents=$2, name=$3, number=$4, updated_at=now() where id=$1',
