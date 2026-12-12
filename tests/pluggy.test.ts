@@ -85,6 +85,23 @@ describe('Pluggy — conversões', () => {
   });
 });
 
+describe('Pluggy — paginação', () => {
+  it('sem cursor e com respostas cortadas, a busca mês a mês não perde transações', async () => {
+    // 2 transações por mês de jan a abr; o "Pluggy" devolve no máximo 3 por pedido, as mais recentes, e nunca dá o cursor
+    const all = ['01', '02', '03', '04'].flatMap(m => [tx(`a${m}`, `2026-${m}-05`, 'X', -1), tx(`b${m}`, `2026-${m}-20`, 'Y', -2)]);
+    const f: typeof fetch = async (input) => {
+      const u = new URL(String(input));
+      if (u.pathname === '/auth') return new Response(JSON.stringify({ apiKey: 'k' }));
+      const from = u.searchParams.get('dateFrom')!, to = u.searchParams.get('dateTo')!;
+      const hit = all.filter(t => t.date.slice(0, 10) >= from && t.date.slice(0, 10) <= to).reverse().slice(0, 3);
+      return new Response(JSON.stringify({ results: hit, next: null }));
+    };
+    const c = new PluggyClient({ clientId: 'id', clientSecret: 's', fetch: f });
+    const got = await c.listTransactions('acc', '2026-01-01', '2026-04-30');
+    expect(got.map(t => t.id).sort()).toEqual(all.map(t => t.id).sort());
+  });
+});
+
 describe('Pluggy — sincronização', () => {
   let env: TestEnv; let acc: string; let crd: string; let api: ReturnType<typeof fakePluggy>; let ofItemId: string;
 
@@ -190,6 +207,22 @@ describe('Pluggy — sincronização', () => {
     expect(await count(env, `description='BANCA'`)).toBe(0);
     const again = await sync(env, api.client, ofItemId);
     expect(again.batches).toHaveLength(0);        // a linha pulada não volta
+  });
+
+  it('salvar a data inicial de novo busca todo o histórico uma vez (o que já veio é ignorado)', async () => {
+    const [it] = await listItems(env.ctx);
+    const conta = it.accounts.find(a => a.external_id === 'acc-1')!;
+    api.state.txs.get('acc-1')!.push(tx('t0', '2026-08-10', 'ESQUECIDA', -1));   // antiga, antes da data inicial atual
+    const r1 = await sync(env, api.client, ofItemId);
+    expect(r1.newRows).toBe(0);
+    await inTx(env, ctx => linkAccount(ctx, conta.id, { accountId: acc }, '2026-08-01'));
+    const r2 = await sync(env, api.client, ofItemId);
+    expect(r2.newRows).toBe(1);
+    const rep = r2.report.find(x => x.kind === 'ACCOUNT')!;
+    expect(rep.from).toBe('2026-08-01');
+    for (const id of r2.batches) await inTx(env, ctx => commitBatch(ctx, id));
+    const r3 = await sync(env, api.client, ofItemId);
+    expect(r3.report.find(x => x.kind === 'ACCOUNT')!.from > '2026-08-01').toBe(true);   // volta ao incremental
   });
 
   it('o que já veio por arquivo aparece como possível duplicado (vincular), não duplica', async () => {

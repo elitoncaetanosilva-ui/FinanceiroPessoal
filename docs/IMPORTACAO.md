@@ -118,7 +118,10 @@ cartão; senão, à mão) com a data inicial → **Sincronizar** → lotes em re
   usado como conferência (não bateria).
 - **Chave**: `pluggy|<id da transação>|1`. Família própria (não `ext:`), para a camada "possível duplicado" achar o mesmo lançamento
   vindo antes por extrato/fatura/manual — ele é **vinculado**, não duplicado.
-- **Janela**: da data escolhida ao ligar ou, depois do primeiro lote confirmado, da última data confirmada menos 15 dias. Transações já
+- **Busca**: em janelas de um mês (cada pedido fica abaixo do limite de 500 por página do Pluggy; janela cheia sem cursor é dividida),
+  seguindo o cursor `next` quando vem. Cada página registra no log só o formato da resposta (`[pluggy] v2/transactions`).
+- **Janela**: da data escolhida ao ligar ou, depois do primeiro lote confirmado, da última data confirmada menos 15 dias.
+  Salvar a data inicial de novo (ou a migration 0006) liga `backfill`: a próxima sincronização busca tudo desde a data inicial. Transações já
   presentes num lote confirmado **ou em revisão** são omitidas — inclusive as marcadas "não importar" (não voltam a cada sincronização).
   Desfazer o lote permite trazê-las de novo.
 - Parcelas: n/N e data da compra do `creditCardMetadata`; as futuras ficam previstas e são realizadas pela camada "previsto correspondente".

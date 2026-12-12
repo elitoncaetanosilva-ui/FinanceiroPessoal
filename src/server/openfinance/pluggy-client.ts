@@ -109,25 +109,68 @@ export class PluggyClient {
   }
 
   /**
-   * Todas as transações da conta no período (YYYY-MM-DD), seguindo o cursor.
+   * Todas as transações da conta no período (YYYY-MM-DD).
    * `GET /v2/transactions?accountId&dateFrom&dateTo` → `{ results, next }`; `next` é uma query string
    * (ex.: `accountId=…&after=…`) ou null na última página. A listagem por página (`GET /transactions`) foi
    * desligada pelo Pluggy (HTTP 410) e a API v2 recusa parâmetros desconhecidos (page, pageSize, from, to).
+   *
+   * Busca em janelas de um mês: cada pedido fica bem abaixo do limite de uma página, então nada se perde
+   * mesmo que o cursor não venha. Se uma janela ainda vier cheia e sem cursor, ela é dividida ao meio.
    */
   async listTransactions(accountId: string, from: string, to?: string): Promise<PluggyTransaction[]> {
+    const end = to ?? new Date().toISOString().slice(0, 10);
+    const byId = new Map<string, PluggyTransaction>();
+    for (let start = from; start <= end; start = addDaysIso(monthEndIso(start), 1)) {
+      const stop = monthEndIso(start) < end ? monthEndIso(start) : end;
+      for (const t of await this.listWindow(accountId, start, stop)) byId.set(t.id, t);
+    }
+    return [...byId.values()];
+  }
+
+  private async listWindow(accountId: string, from: string, to: string): Promise<PluggyTransaction[]> {
     const out: PluggyTransaction[] = [];
     const seen = new Set<string>();
     let after: string | undefined;
-    for (let i = 0; i < 500; i++) {
-      const j = await this.call<{ results?: PluggyTransaction[]; next?: string | null }>(
+    let pages = 0;
+    for (; pages < 200; pages++) {
+      const j = await this.call<Record<string, unknown> & { results?: PluggyTransaction[] }>(
         'GET', '/v2/transactions', after ? { accountId, after } : { accountId, dateFrom: from, dateTo: to });
-      out.push(...(j.results ?? []));
-      after = cursorFrom(j.next);
-      if (!after || seen.has(after) || !j.results?.length) break;
+      const results = Array.isArray(j.results) ? j.results : [];
+      out.push(...results);
+      const next = nextOf(j);
+      after = cursorFrom(next);
+      // diagnóstico sem dados financeiros: só o formato da resposta (lido nos logs da Vercel)
+      console.info('[pluggy] v2/transactions', JSON.stringify({
+        from, to, page: pages + 1, keys: Object.keys(j), results: results.length,
+        next: next == null ? null : typeof next, nextHasAfter: Boolean(after),
+      }));
+      if (!after || seen.has(after) || !results.length) break;
       seen.add(after);
+    }
+    if (!after && out.length >= FULL_PAGE && from < to) {
+      // janela cheia sem cursor: divide ao meio para não perder transações
+      const mid = addDaysIso(from, Math.floor(diffDaysIso(to, from) / 2));
+      const byId = new Map<string, PluggyTransaction>();
+      for (const t of [...await this.listWindow(accountId, from, mid), ...await this.listWindow(accountId, addDaysIso(mid, 1), to)]) byId.set(t.id, t);
+      return [...byId.values()];
     }
     return out;
   }
+}
+
+/** Uma página "cheia" do Pluggy: com essa quantidade e sem cursor, pode haver mais transações na janela. */
+const FULL_PAGE = 500;
+
+const addDaysIso = (d: string, n: number) => new Date(Date.parse(d + 'T00:00:00Z') + n * 86400000).toISOString().slice(0, 10);
+const diffDaysIso = (a: string, b: string) => Math.round((Date.parse(a + 'T00:00:00Z') - Date.parse(b + 'T00:00:00Z')) / 86400000);
+const monthEndIso = (d: string) => { const [y, m] = d.split('-').map(Number); return new Date(Date.UTC(y, m, 0)).toISOString().slice(0, 10); };
+
+/** O link da próxima página, onde quer que o Pluggy o coloque (`next`, `nextCursor`, `links.next`, `pagination.next`…). */
+function nextOf(j: Record<string, unknown>): string | null {
+  const pick = (v: unknown) => (typeof v === 'string' && v ? v : null);
+  const obj = (v: unknown) => (v && typeof v === 'object' ? v as Record<string, unknown> : {});
+  return pick(j.next) ?? pick(j.nextCursor) ?? pick(j.cursor) ?? pick(j.after)
+    ?? pick(obj(j.links).next) ?? pick(obj(j.pagination).next) ?? pick(obj(j.pagination).nextCursor) ?? pick(obj(j.page).next);
 }
 
 /** Extrai o cursor `after` do `next` do Pluggy (query string, URL ou, por garantia, o cursor puro). */
