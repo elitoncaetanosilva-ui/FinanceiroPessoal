@@ -139,6 +139,8 @@ describe('Pluggy — sincronização', () => {
     expect(r.error).toBeUndefined();
     expect(r.batches).toHaveLength(3);
     expect(r.newRows).toBe(4 + 2 + 2);            // a pendente (c5) fica para depois
+    const repCard = r.report.find(x => x.kind === 'CARD')!;
+    expect(repCard).toMatchObject({ fetched: 5, added: 4, pending: 1, known: 0, first: '2026-08-05', last: '2026-09-05' });
     expect(api.state.authCalls).toBe(1);          // reaproveita a apiKey
     expect(api.state.calls.filter(c => c.includes('/v2/transactions') && c.includes('after=')).length).toBeGreaterThan(0);   // seguiu o cursor
     expect(api.state.calls.some(c => c.includes('GET /transactions'))).toBe(false);                 // endpoint antigo (410) não é usado
@@ -170,6 +172,9 @@ describe('Pluggy — sincronização', () => {
     const r = await sync(env, api.client, ofItemId);
     expect(r.batches).toHaveLength(0);
     expect(await count(env)).toBe(before);
+    const repConta = r.report.find(x => x.kind === 'ACCOUNT')!;
+    expect(repConta.added).toBe(0);
+    expect(repConta.known).toBe(repConta.fetched);   // "nada novo" explicado: tudo já tinha vindo
   });
 
   it('só as transações novas entram; a pendente entra quando confirmada; "não importar" não volta', async () => {

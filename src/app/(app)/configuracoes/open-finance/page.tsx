@@ -53,7 +53,12 @@ export default async function OpenFinance() {
         return (
           <Card key={it.id}>
             <CardTitle action={<Badge tone={st.tone}>{st.label}</Badge>}>{it.connector_name ?? 'Banco'}</CardTitle>
-            <p className="mb-3 text-xs text-muted">Última sincronização: {fmtWhen(it.last_sync_at)}</p>
+            <p className="text-xs text-muted">Última sincronização: {fmtWhen(it.last_sync_at)}</p>
+            <p className="mb-3 text-xs text-muted">Dados do banco no Pluggy atualizados em: {fmtWhen(it.data_updated_at)}
+              {it.data_updated_at && Date.now() - new Date(it.data_updated_at).getTime() > 2 * 86400_000 && (
+                <span className="text-warning"> — desatualizados: atualize a conexão no Meu Pluggy (my.pluggy.ai).</span>
+              )}
+            </p>
             {it.last_error && <p className="mb-3 rounded-xl px-3 py-2 text-sm text-danger">{it.last_error}</p>}
 
             <ul className="mb-4 divide-y divide-border">
@@ -91,6 +96,9 @@ export default async function OpenFinance() {
               <ActionButton run={removeItemAction.bind(null, it.id)} variant="ghost" confirm="Remover conexão?">Remover</ActionButton>
             </div>
             {!linked && <p className="mt-2 text-xs text-muted">Ligue ao menos uma conta ou cartão para sincronizar.</p>}
+            {linked && it.accounts.some(a => !a.account_id && !a.card_id) && (
+              <p className="mt-2 text-xs text-muted">Contas marcadas “não sincronizar” ficam de fora: escolha a conta/cartão do app e salve para incluí-las.</p>
+            )}
           </Card>
         );
       })}
