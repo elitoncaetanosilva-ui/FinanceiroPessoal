@@ -15,6 +15,7 @@ PostgreSQL (Neon em produção; PGlite — Postgres em WASM — em desenvolvimen
 | `0002_import_rows.sql` | Campos de trabalho da revisão de importação e do desfazer |
 | `0003_budget_negative.sql` | Orçamento pode ser negativo (como na planilha) |
 | `0004_open_finance.sql` | Conexões do Pluggy (`of_items`) e contas do banco ligadas a contas/cartões (`of_accounts`) |
+| `0005_of_items_data_updated.sql` | Quando o Pluggy buscou os dados no banco pela última vez (`of_items.data_updated_at`) |
 
 ## Seed
 

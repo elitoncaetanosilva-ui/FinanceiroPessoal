@@ -123,6 +123,10 @@ cartão; senão, à mão) com a data inicial → **Sincronizar** → lotes em re
   Desfazer o lote permite trazê-las de novo.
 - Parcelas: n/N e data da compra do `creditCardMetadata`; as futuras ficam previstas e são realizadas pela camada "previsto correspondente".
 - Lotes do Pluggy são incrementais (`Importer.partial`): não acusam "linhas que sumiram" da fatura.
+- **Relatório por conta**: cada sincronização mostra, por conta, quantas transações o Pluggy devolveu (e o intervalo de datas),
+  quantas são novas, já trazidas, anteriores à data inicial ou pendentes — explica um "nada novo".
+- **Meu Pluggy**: itens do Meu Pluggy não aceitam `PATCH /items` (HTTP 400 "MeuPluggy item cant be updated"); a atualização com o
+  banco é feita no próprio Meu Pluggy. A tela mostra quando os dados foram atualizados (`item.lastUpdatedAt`) e avisa se passou de 2 dias.
 - **Rotina diária**: com o Pluggy configurado, o cron sincroniza todas as conexões (lotes esperam revisão) e pede ao Pluggy dados novos
   (`PATCH /items/{id}`) para a próxima rodada. Na tela, "Pedir atualização ao banco" faz o mesmo.
 - Endpoints usados (`pluggy-client.ts`): `POST /auth`, `GET/PATCH /items/{id}`, `GET /accounts?itemId`, `GET /v2/transactions?accountId&dateFrom&dateTo` (cursor: `next` → `after`; o antigo `GET /transactions` responde 410),

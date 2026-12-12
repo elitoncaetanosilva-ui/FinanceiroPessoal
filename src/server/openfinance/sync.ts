@@ -26,7 +26,7 @@ const digits = (s: string | null | undefined) => (s ?? '').replace(/\D/g, '').re
 
 export interface OfItemView {
   id: string; item_id: string; connector_name: string | null; status: string | null; last_sync_at: Date | null; last_error: string | null;
-  accounts: OfAccountView[];
+  data_updated_at: Date | null; accounts: OfAccountView[];
 }
 export interface OfAccountView {
   id: string; external_id: string; kind: 'ACCOUNT' | 'CARD'; name: string; number: string | null; balance_cents: number | null;
@@ -35,7 +35,7 @@ export interface OfAccountView {
 
 export async function listItems(ctx: Ctx): Promise<OfItemView[]> {
   const items = await ctx.q.query<Omit<OfItemView, 'accounts'>>(
-    'select id, item_id, connector_name, status, last_sync_at, last_error from of_items where user_id=$1 order by created_at', [ctx.userId]);
+    'select id, item_id, connector_name, status, last_sync_at, last_error, data_updated_at from of_items where user_id=$1 order by created_at', [ctx.userId]);
   const accs = await ctx.q.query<OfAccountView & { of_item_id: string }>(
     `select o.id, o.of_item_id, o.external_id, o.kind, o.name, o.number, o.balance_cents, o.account_id, o.card_id, o.sync_from,
        coalesce(a.name, c.name) as holder_name
@@ -63,9 +63,10 @@ export async function fetchItem(client: PluggyClient, itemId: string) {
 export async function saveItem(ctx: Ctx, data: { item: PluggyItem; accounts: PluggyAccount[] }): Promise<string> {
   const { item, accounts } = data;
   const r = await ctx.q.query<{ id: string }>(
-    `insert into of_items(user_id, provider, item_id, connector_name, status) values ($1,'PLUGGY',$2,$3,$4)
-     on conflict (user_id, provider, item_id) do update set connector_name=excluded.connector_name, status=excluded.status
-     returning id`, [ctx.userId, item.id, item.connector?.name ?? null, item.status ?? null]);
+    `insert into of_items(user_id, provider, item_id, connector_name, status, data_updated_at) values ($1,'PLUGGY',$2,$3,$4,$5)
+     on conflict (user_id, provider, item_id) do update set connector_name=excluded.connector_name, status=excluded.status,
+       data_updated_at=coalesce(excluded.data_updated_at, of_items.data_updated_at)
+     returning id`, [ctx.userId, item.id, item.connector?.name ?? null, item.status ?? null, item.lastUpdatedAt ?? null]);
   const ofItemId = r[0].id;
   const institution = item.connector?.name ?? null;
   for (const a of accounts) {
@@ -194,7 +195,17 @@ export async function fetchUpdates(ctx: Ctx, client: PluggyClient, ofItemId: str
   }
 }
 
-export interface SyncResult { batches: string[]; newRows: number; error?: string }
+/** O que aconteceu com as transações de cada conta numa sincronização (para entender um "nada novo"). */
+export interface SyncAccountReport {
+  name: string; kind: 'ACCOUNT' | 'CARD'; from: ISODate;
+  fetched: number;        // devolvidas pelo Pluggy no período
+  pending: number;        // ainda pendentes no banco (entram quando confirmadas)
+  known: number;          // já trazidas antes (lote em revisão ou confirmado)
+  beforeWindow: number;   // anteriores à data inicial
+  added: number;          // novas, nos lotes criados agora
+  first: ISODate | null; last: ISODate | null;   // datas extremas do que veio do Pluggy
+}
+export interface SyncResult { batches: string[]; newRows: number; report: SyncAccountReport[]; dataUpdatedAt?: string | null; error?: string }
 
 /**
  * Grava o que veio do Pluggy como lotes em revisão (um por conta; no cartão, um por fatura).
@@ -206,9 +217,10 @@ export async function applyUpdates(ctx: Ctx, f: FetchedUpdates): Promise<SyncRes
   if (!own[0]) throw new DomainError('Conexão não encontrada.');
   if (f.error) {
     await ctx.q.query('update of_items set last_error=$2, last_sync_at=now() where id=$1', [f.ofItemId, f.error]);
-    return { batches: [], newRows: 0, error: f.error };
+    return { batches: [], newRows: 0, report: [], error: f.error };
   }
   const batches: string[] = [];
+  const report: SyncAccountReport[] = [];
   let newRows = 0;
   for (const a of f.accounts) {
     const { link } = a;
@@ -228,6 +240,15 @@ export async function applyUpdates(ctx: Ctx, f: FetchedUpdates): Promise<SyncRes
        where b.user_id=$1 and b.importer_id=$2 and b.status in ('DRAFT','COMMITTED') and b.${col}=$3 and ir.external_id = any($4::text[])`,
       [ctx.userId, pluggy.id, holderId, ids])).map(r => r.external_id));
     const fresh = a.transactions.filter(t => !known.has(t.id) && (pluggyDate(t.date) ?? '') >= a.from);
+    const dates = a.transactions.map(t => pluggyDate(t.date)).filter((d): d is ISODate => !!d).sort();
+    const rep: SyncAccountReport = {
+      name: link.name, kind: link.kind, from: a.from, fetched: a.transactions.length,
+      pending: fresh.filter(t => t.status && t.status !== 'POSTED').length,
+      known: a.transactions.filter(t => known.has(t.id)).length,
+      beforeWindow: a.transactions.filter(t => !known.has(t.id) && (pluggyDate(t.date) ?? '') < a.from).length,
+      added: 0, first: dates[0] ?? null, last: dates[dates.length - 1] ?? null,
+    };
+    report.push(rep);
     const account = a.account ?? { id: link.external_id, type: link.kind === 'CARD' ? 'CREDIT' : 'BANK', name: link.name };
     for (const chunk of buildChunks(account, fresh, a.bills, f.institution ?? 'Open Finance')) {
       const real = chunk.parsed.rows.filter(r => !r.error);
@@ -238,9 +259,12 @@ export async function applyUpdates(ctx: Ctx, f: FetchedUpdates): Promise<SyncRes
         { accountId: link.account_id, cardId: link.card_id });
       batches.push(id);
       newRows += real.length;
+      rep.added += real.length;
     }
   }
-  await ctx.q.query('update of_items set status=coalesce($2, status), last_sync_at=now(), last_error=null where id=$1', [f.ofItemId, f.item?.status ?? null]);
-  return { batches, newRows };
+  const dataUpdatedAt = f.item?.lastUpdatedAt ?? null;
+  await ctx.q.query('update of_items set status=coalesce($2, status), data_updated_at=coalesce($3::timestamptz, data_updated_at), last_sync_at=now(), last_error=null where id=$1',
+    [f.ofItemId, f.item?.status ?? null, dataUpdatedAt]);
+  return { batches, newRows, report, dataUpdatedAt };
 }
 

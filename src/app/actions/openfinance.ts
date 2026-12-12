@@ -55,7 +55,12 @@ export async function refreshItemAction(ofItemId: string): Promise<ActionResult>
     const ctx = await readCtx();
     const it = (await ctx.q.query<{ item_id: string }>('select item_id from of_items where id=$1 and user_id=$2', [ofItemId, ctx.userId]))[0];
     if (!it) throw new DomainError('Conexão não encontrada.');
-    const item = await pluggyFromEnv().updateItem(it.item_id);
+    const item = await pluggyFromEnv().updateItem(it.item_id).catch((e: unknown) => {
+      if (e instanceof DomainError && /MeuPluggy|cant be updated|can't be updated/i.test(e.message)) {
+        throw new DomainError('Conexões do Meu Pluggy são atualizadas pelo próprio Meu Pluggy: abra my.pluggy.ai, atualize a conexão do banco lá e depois toque em "Sincronizar agora" aqui.');
+      }
+      throw e;
+    });
     await writeTx(c => c.q.query('update of_items set status=$3 where id=$1 and user_id=$2', [ofItemId, c.userId, item.status ?? null]));
   }, 'Atualização pedida ao banco. Sincronize de novo em alguns minutos.');
   revalidatePath(PAGE);
