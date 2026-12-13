@@ -288,6 +288,24 @@ describe('Pluggy — sincronização', () => {
     expect(await count(env, 'account_id=$1', [acc])).toBe(before);
   });
 
+  it('conta que aparece depois na conexão (outro banco no Meu Pluggy) entra na tela e é ligada pelo número', async () => {
+    const nu = await account(env, 'Nubank Conta', 'DIGITAL', 85, '2026-09-30');
+    await env.db.query(`update accounts set number='34478014-3' where id=$1`, [nu]);
+    api.state.accounts.push(
+      { id: 'nu-acc', type: 'BANK', subtype: 'CHECKING_ACCOUNT', name: 'Nu Pagamentos', number: '34478014-3', balance: 0.85 },
+      { id: 'nu-card', type: 'CREDIT', subtype: 'CREDIT_CARD', name: 'platinum', number: null, balance: 1340.51 },
+    );
+    await sync(env, api.client, ofItemId);
+    const [it] = await listItems(env.ctx);
+    expect(it.accounts.find(a => a.external_id === 'nu-acc')!.account_id).toBe(nu);
+    expect(it.accounts.find(a => a.external_id === 'nu-card')).toMatchObject({ kind: 'CARD', card_id: null });   // fica para ligar à mão
+    // uma conta deixada "não sincronizar" não é religada sozinha
+    await inTx(env, ctx => linkAccount(ctx, it.accounts.find(a => a.external_id === 'nu-acc')!.id, {}));
+    await sync(env, api.client, ofItemId);
+    const [again] = await listItems(env.ctx);
+    expect(again.accounts.find(a => a.external_id === 'nu-acc')!.account_id).toBeNull();
+  });
+
   it('erro do Pluggy fica registrado na conexão, sem quebrar', async () => {
     const client = new PluggyClient({ clientId: 'id', clientSecret: 'errado', fetch: api.fetch });
     const r = await sync(env, client, ofItemId);

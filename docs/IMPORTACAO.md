@@ -135,6 +135,9 @@ cartão; senão, à mão) com a data inicial → **Sincronizar** → lotes em re
 - Lotes do Pluggy são incrementais (`Importer.partial`): não acusam "linhas que sumiram" da fatura.
 - **Relatório por conta**: cada sincronização mostra, por conta, quantas transações o Pluggy devolveu (e o intervalo de datas),
   quantas são novas, já trazidas, anteriores à data inicial ou pendentes — explica um "nada novo".
+- **Contas novas na conexão**: cada sincronização grava as contas que o banco devolve. Uma conta que aparece depois (ex.: outro
+  banco conectado no Meu Pluggy entra no mesmo item "MeuPluggy") surge na tela e, se casar pelo número, já fica ligada. Contas
+  que já existiam e estão "não sincronizar" continuam assim.
 - **Meu Pluggy**: itens do Meu Pluggy não aceitam `PATCH /items` (HTTP 400 "MeuPluggy item cant be updated"); a atualização com o
   banco é feita no próprio Meu Pluggy. A tela mostra quando os dados foram atualizados (`item.lastUpdatedAt`) e avisa se passou de 2 dias.
 - **Rotina diária**: com o Pluggy configurado, o cron sincroniza todas as conexões (lotes esperam revisão) e pede ao Pluggy dados novos
