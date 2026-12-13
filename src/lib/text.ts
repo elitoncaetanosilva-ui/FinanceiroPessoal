@@ -39,16 +39,31 @@ export function coreDescription(desc: string): string {
   return d;
 }
 
+/**
+ * Prefixos do extrato via Open Finance ("Pagamento de Pix QR Code SERRA DIESEL", "Compra débito Starkpark",
+ * "TED recebida …"). Não identificam o estabelecimento: sem tirá-los, o padrão sugerido virava "PAGAMENTO",
+ * "DEBITO" ou "RECEBIDA" e a regra aprendida pegava quase toda a conta. Ficam fora de coreDescription porque
+ * ela compõe chaves de deduplicação/parcelas já gravadas.
+ */
+const OF_PREFIXES = [
+  'PAGAMENTO DE PIX QR CODE ', 'PAGAMENTO DE BOLETO ', 'PAGAMENTO DE IMPOSTO ', 'PAGAMENTO DE ',
+  'DEBITO AUTOMATICO DA ', 'DEBITO AUTOMATICO ', 'COMPRA DEBITO ', 'COMPRA CREDITO ',
+  'TED RECEBIDA ', 'TED ENVIADA ', 'PIX RECEBIDO ', 'PIX ENVIADO ', 'SAIDA ', 'ENTRADA ', 'RENDIMENTOS ',
+];
+const GENERIC_WORDS = new Set(['PAGAMENTO', 'DEBITO', 'CREDITO', 'SAIDA', 'ENTRADA', 'RECEBIDA', 'RECEBIDO', 'ENVIADA', 'ENVIADO', 'TRANSFERENCIA']);
+
 /** Sugere o padrão (CONTAINS) de uma regra aprendida a partir de uma descrição. */
 export function suggestPattern(desc: string): string {
-  const core = coreDescription(desc);
+  let d = norm(desc);
+  for (const p of OF_PREFIXES) if (d.startsWith(p) && d.length > p.length) { d = d.slice(p.length); break; }
+  const core = coreDescription(d);
   const tokens = core.split(' ').filter(Boolean);
   const out: string[] = [];
   for (const t of tokens) {
     if (/\d/.test(t) && out.length) break;          // "FILIAL 173CAXIAS" → para no número
     out.push(t.replace(/\d+$/, ''));
     const joined = out.join(' ');
-    if (out.length === 1 && t.length >= 5 && !GENERIC_FIRST.has(t)) break;
+    if (out.length === 1 && t.length >= 5 && !GENERIC_FIRST.has(t) && !GENERIC_WORDS.has(t)) break;
     if (out.length >= 2 && joined.length >= 6) break;
     if (out.length >= 3) break;
   }

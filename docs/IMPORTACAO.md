@@ -66,6 +66,10 @@ Ordem (`src/server/domain/classification.ts`):
 Com confiança ≥ **0,85** a linha já entra classificada; abaixo disso fica **pendente** com a sugestão exibida (tela Pendentes).
 Regras aceitam filtro de sentido (entrada/saída), conta/cartão e faixa de valor; tipos: contém, começa com, igual, expressão regular.
 Padrões mais longos e de maior prioridade vencem (evita "TIM" pegar "TIMY ALIMENTOS").
+O padrão sugerido para uma regra aprendida (e o rótulo dos grupos em Pendentes → Agrupados) vem de `suggestPattern`
+(`src/lib/text.ts`). Ele descarta os prefixos do extrato Open Finance ("Pagamento de Pix QR Code", "Compra débito",
+"Débito automático DA", "TED recebida", "Saída"…) e palavras genéricas como PAGAMENTO/DEBITO. Sem isso, um toque
+no grupo criava regras como "PAGAMENTO" → Internet, que pegavam quase toda a conta.
 
 **Aprendizado**: ao classificar com "aplicar a semelhantes", o app cria a regra com o trecho sugerido (editável, ex.: `SERRA DIESE`, `ZAFFARI`)
 e classifica na hora os pendentes que contêm o trecho.

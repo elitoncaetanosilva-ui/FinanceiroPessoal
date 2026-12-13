@@ -8,6 +8,7 @@ import { cardSummaries, statementViews } from '@/server/domain/cards';
 import { toCents, splitInstallments } from '@/lib/money';
 import { parseDate, addMonths, easter, firstBusinessDay } from '@/lib/dates';
 import { subsetSum } from '@/server/domain/incomes';
+import { suggestPattern } from '@/lib/text';
 
 async function econ(env: TestEnv, from = '2026-01-01', to = '2027-12-01') {
   const rows = await categoryTotals(env.ctx, from, to);
@@ -39,6 +40,20 @@ describe('utilitários', () => {
     expect(parseDate(46270)).toBe('2026-09-05');
     expect(parseDate('31/02/2026')).toBeNull();
     expect(addMonths('2026-01-31', 1)).toBe('2026-02-28');
+  });
+  it('padrão sugerido ignora os prefixos do extrato Open Finance', () => {
+    expect(suggestPattern('Pagamento de Pix QR Code SERRA DIESEL')).toBe('SERRA');
+    expect(suggestPattern('Compra débito Starkpark')).toBe('STARKPARK');
+    expect(suggestPattern('Débito automático DA CLARO CELULAR 5')).toBe('CLARO');
+    expect(suggestPattern('Pagamento de boleto BANCO BRADESCARD S A')).toBe('BANCO BRADESCARD');
+    expect(suggestPattern('Saída Pagamento Tributo Das')).toBe('PAGAMENTO TRIBUTO');
+    expect(suggestPattern('Pagamento de imposto IOF')).toBe('IOF');
+    expect(suggestPattern('TED recebida CAIXA ECONOMICA FEDERAL')).toBe('CAIXA');
+    for (const d of ['Pagamento de boleto J TOMASI IMOVEIS', 'Compra débito Via Economia Atacadi', 'Saída JUROS LIMITE DA CONTA'])
+      expect(['PAGAMENTO', 'DEBITO', 'SAIDA', 'RECEBIDA']).not.toContain(suggestPattern(d));
+    // formatos antigos (arquivo do Itaú / fatura) continuam iguais
+    expect(suggestPattern('PIX QRS SERRA DIESE08/10')).toBe('SERRA');
+    expect(suggestPattern('FILIAL 173CAXIAS DO SUL')).toBe('FILIAL');
   });
   it('parcelas fecham o total, diferença na 1ª', () => {
     expect(splitInstallments(120000, 6)).toEqual([20000, 20000, 20000, 20000, 20000, 20000]);
