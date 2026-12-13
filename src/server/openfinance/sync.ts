@@ -13,7 +13,7 @@ import { norm } from '@/lib/text';
 import { audit } from '../domain/audit';
 import type { Ctx } from '../domain/types';
 import { DomainError } from '../domain/types';
-import { buildChunks, pluggy, pluggyDate, pluggyKind } from '../import/importers/pluggy';
+import { buildChunks, isPendingTx, PENDING_KEY_PREFIX, pluggy, pluggyDate, pluggyKind } from '../import/importers/pluggy';
 import { createBatchFromParsed } from '../import/pipeline';
 import type { PluggyAccount, PluggyBill, PluggyClient, PluggyItem, PluggyTransaction } from './pluggy-client';
 
@@ -68,10 +68,20 @@ export async function saveItem(ctx: Ctx, data: { item: PluggyItem; accounts: Plu
        data_updated_at=coalesce(excluded.data_updated_at, of_items.data_updated_at)
      returning id`, [ctx.userId, item.id, item.connector?.name ?? null, item.status ?? null, item.lastUpdatedAt ?? null]);
   const ofItemId = r[0].id;
-  const institution = item.connector?.name ?? null;
+  await upsertAccounts(ctx, ofItemId, accounts, item.connector?.name ?? null, false);
+  return ofItemId;
+}
+
+/**
+ * Grava as contas/cartões do item e tenta ligar os que não estão ligados a uma conta/cartão do app.
+ * `onlyNew`: liga sozinho só as contas que aparecem agora pela primeira vez (na sincronização, uma conta que você
+ * deixou "não sincronizar" continua assim).
+ */
+async function upsertAccounts(ctx: Ctx, ofItemId: string, accounts: PluggyAccount[], institution: string | null, onlyNew: boolean) {
   for (const a of accounts) {
     const kind = pluggyKind(a);
     const balance = a.balance != null ? Math.round(a.balance * 100) * (kind === 'CARD' ? -1 : 1) : null;
+    const existed = (await ctx.q.query('select 1 from of_accounts where user_id=$1 and external_id=$2', [ctx.userId, a.id]))[0];
     const saved = await ctx.q.query<{ id: string; account_id: string | null; card_id: string | null }>(
       `insert into of_accounts(user_id, of_item_id, external_id, kind, name, number, balance_cents) values ($1,$2,$3,$4,$5,$6,$7)
        on conflict (user_id, external_id) do update set of_item_id=excluded.of_item_id, name=excluded.name, number=excluded.number,
@@ -79,11 +89,10 @@ export async function saveItem(ctx: Ctx, data: { item: PluggyItem; accounts: Plu
        returning id, account_id, card_id`,
       [ctx.userId, ofItemId, a.id, kind, (a.marketingName || a.name || 'Conta').slice(0, 120), a.number ?? null, balance]);
     const s = saved[0];
-    if (s.account_id || s.card_id) continue;
+    if (s.account_id || s.card_id || (onlyNew && existed)) continue;
     const guess = await guessHolder(ctx, kind, a.number ?? null, institution);
     if (guess) await linkAccount(ctx, s.id, guess);
   }
-  return ofItemId;
 }
 
 async function guessHolder(ctx: Ctx, kind: 'ACCOUNT' | 'CARD', number: string | null, institution: string | null) {
@@ -157,7 +166,12 @@ interface LinkedAccount {
 }
 
 export interface FetchedAccount { link: LinkedAccount; account: PluggyAccount | null; from: ISODate; transactions: PluggyTransaction[]; bills: PluggyBill[] }
-export interface FetchedUpdates { ofItemId: string; item: PluggyItem | null; institution: string | null; accounts: FetchedAccount[]; error?: string }
+export interface FetchedUpdates {
+  ofItemId: string; item: PluggyItem | null; institution: string | null; accounts: FetchedAccount[];
+  /** Todas as contas que o banco devolve agora — inclusive as novas (ex.: outro banco que entrou numa conexão do Meu Pluggy). */
+  remote?: PluggyAccount[];
+  error?: string;
+}
 
 /** A partir de quando buscar: último lote do Pluggy confirmado (menos a sobreposição) ou a data escolhida ao ligar. */
 async function windowStart(ctx: Ctx, l: LinkedAccount): Promise<ISODate> {
@@ -189,7 +203,7 @@ export async function fetchUpdates(ctx: Ctx, client: PluggyClient, ofItemId: str
       const bills = l.kind === 'CARD' ? await client.listBills(l.external_id) : [];
       accounts.push({ link: l, account: remote.find(a => a.id === l.external_id) ?? null, from, transactions, bills });
     }
-    return { ofItemId, item, institution: item.connector?.name ?? it.connector_name, accounts };
+    return { ofItemId, item, institution: item.connector?.name ?? it.connector_name, accounts, remote };
   } catch (e) {
     if (e instanceof DomainError) return { ofItemId, item: null, institution: it.connector_name, accounts: [], error: e.message };
     throw e;
@@ -205,6 +219,8 @@ export interface SyncAccountReport {
   beforeWindow: number;   // anteriores à data inicial
   added: number;          // novas, nos lotes criados agora
   first: ISODate | null; last: ISODate | null;   // datas extremas do que veio do Pluggy
+  /** Cartão: compras pendentes trazidas antes que o banco não devolve mais (canceladas, ou confirmadas com outro id ainda em revisão). */
+  vanished?: number;
 }
 export interface SyncResult { batches: string[]; newRows: number; report: SyncAccountReport[]; dataUpdatedAt?: string | null; error?: string }
 
@@ -220,6 +236,8 @@ export async function applyUpdates(ctx: Ctx, f: FetchedUpdates): Promise<SyncRes
     await ctx.q.query('update of_items set last_error=$2, last_sync_at=now() where id=$1', [f.ofItemId, f.error]);
     return { batches: [], newRows: 0, report: [], error: f.error };
   }
+  // contas que apareceram na conexão depois de ela ser criada passam a aparecer na tela (e as que casarem, já ligadas)
+  if (f.remote) await upsertAccounts(ctx, f.ofItemId, f.remote, f.institution, true);
   const batches: string[] = [];
   const report: SyncAccountReport[] = [];
   let newRows = 0;
@@ -245,25 +263,54 @@ export async function applyUpdates(ctx: Ctx, f: FetchedUpdates): Promise<SyncRes
     const dates = a.transactions.map(t => pluggyDate(t.date)).filter((d): d is ISODate => !!d).sort();
     const rep: SyncAccountReport = {
       name: link.name, kind: link.kind, from: a.from, fetched: a.transactions.length,
-      pending: fresh.filter(t => t.status && t.status !== 'POSTED').length,
+      pending: fresh.filter(isPendingTx).length,
       known: a.transactions.filter(t => known.has(t.id)).length,
       beforeWindow: a.transactions.filter(t => !known.has(t.id) && (pluggyDate(t.date) ?? '') < a.from).length,
       added: 0, first: dates[0] ?? null, last: dates[dates.length - 1] ?? null,
     };
     report.push(rep);
     const account = a.account ?? { id: link.external_id, type: link.kind === 'CARD' ? 'CREDIT' : 'BANK', name: link.name };
-    for (const chunk of buildChunks(account, fresh, a.bills, f.institution ?? 'Open Finance')) {
+    for (const chunk of buildChunks(account, fresh, a.bills, f.institution ?? 'Open Finance', dates[dates.length - 1] ?? null)) {
       const real = chunk.parsed.rows.filter(r => !r.error);
       if (!real.length) continue;
       const sha = createHash('sha256').update(real.map(r => r.externalId).sort().join(',')).digest('hex');
       const label = chunk.dueDate ? `fatura ${chunk.dueDate.slice(5, 7)}/${chunk.dueDate.slice(0, 4)}` : `até ${(chunk.parsed.period.end ?? '').split('-').reverse().join('/')}`;
       const id = await createBatchFromParsed(ctx, chunk.parsed, { name: `Open Finance · ${link.name} · ${label}`, sha256: sha, size: real.length },
         { accountId: link.account_id, cardId: link.card_id });
+      if (link.kind === 'CARD') await keepDistinctFromLivePending(ctx, id, ids);
       batches.push(id);
       newRows += real.length;
       rep.added += real.length;
     }
+    if (link.kind === 'CARD') {
+      const gone = await ctx.q.query<{ n: number }>(
+        `select count(*)::int as n from movements where user_id=$1 and card_id=$2 and deleted_at is null and status='REALIZED'
+           and dedup_key like $3 and date >= $4 and not (external_id = any($5::text[]))`,
+        [ctx.userId, link.card_id, `${PENDING_KEY_PREFIX}|%`, a.from, ids]);
+      if (gone[0]?.n) rep.vanished = gone[0].n;
+    }
   }
+  return finishSync(ctx, f, batches, newRows, report);
+}
+
+/**
+ * Uma compra confirmada só substitui uma pendente trazida antes se o banco não devolve mais a pendente
+ * (o id mudou ao confirmar). Pendente ainda viva = outra compra de mesmo valor em dia próximo → entra como nova.
+ */
+async function keepDistinctFromLivePending(ctx: Ctx, batchId: string, liveIds: string[]) {
+  const wrong = await ctx.q.query<{ id: string }>(
+    `update import_rows ir set status='NEW', action='IMPORT', matched_movement_id=null, message=null
+     from movements m
+     where ir.batch_id=$1 and ir.status='POSSIBLE_DUPLICATE' and m.id=ir.matched_movement_id
+       and m.dedup_key like $2 and m.external_id = any($3::text[])
+     returning ir.id`, [batchId, `${PENDING_KEY_PREFIX}|%`, liveIds]);
+  if (!wrong.length) return;
+  await ctx.q.query(
+    `update import_batches set stats = stats || jsonb_build_object('new', coalesce((stats->>'new')::int, 0) + $2::int,
+       'possible', greatest(coalesce((stats->>'possible')::int, 0) - $2::int, 0)) where id=$1`, [batchId, wrong.length]);
+}
+
+async function finishSync(ctx: Ctx, f: FetchedUpdates, batches: string[], newRows: number, report: SyncAccountReport[]): Promise<SyncResult> {
   const dataUpdatedAt = f.item?.lastUpdatedAt ?? null;
   await ctx.q.query('update of_items set status=coalesce($2, status), data_updated_at=coalesce($3::timestamptz, data_updated_at), last_sync_at=now(), last_error=null where id=$1',
     [f.ofItemId, f.item?.status ?? null, dataUpdatedAt]);

@@ -30,6 +30,13 @@ export function pluggyKind(a: Pick<PluggyAccount, 'type'>): 'ACCOUNT' | 'CARD' {
   return a.type === 'CREDIT' ? 'CARD' : 'ACCOUNT';
 }
 
+/** Transação ainda não confirmada pelo banco (no cartão, a fatura aberta costuma vir assim até fechar). */
+export const isPendingTx = (t: Pick<PluggyTransaction, 'status'> | null | undefined) => Boolean(t?.status && t.status !== 'POSTED');
+/** Linha vinda de uma transação pendente (o `raw` da linha é a transação do Pluggy). */
+const pendingRow = (raw: unknown) => Boolean(raw && typeof raw === 'object' && isPendingTx(raw as PluggyTransaction));
+/** Prefixo da chave de uma compra pendente no cartão: difere de `pluggy|` para a versão confirmada ser vinculada a ela. */
+export const PENDING_KEY_PREFIX = 'pluggy-pend';
+
 export function toCanonical(t: PluggyTransaction, kind: 'ACCOUNT' | 'CARD', index: number): CanonicalRow {
   const description = (t.descriptionRaw || t.description || 'Lançamento').replace(/\s+/g, ' ').trim();
   const date = pluggyDate(t.date);
@@ -54,13 +61,20 @@ export interface PluggyChunk { parsed: ParsedFile; dueDate: ISODate | null }
 /**
  * Monta os "arquivos" de uma conta do Pluggy: conta → um; cartão → um por fatura
  * (pelo billId da transação; sem fatura = fatura aberta, que o pipeline calcula pelo ciclo do cartão).
- * Só transações POSTED: as pendentes mudam de id/valor e entram numa sincronização seguinte.
+ *
+ * Conta: só transações POSTED (as pendentes entram numa sincronização seguinte).
+ * Cartão: as pendentes também entram — no Itaú as compras da fatura aberta ficam pendentes até a fatura fechar, e sem
+ * elas a fatura atual nunca aparece. Recebem a chave `pluggy-pend|…`: quando o banco confirma com outro id, a versão
+ * confirmada cai na camada "possível duplicado" e é vinculada à pendente (não duplica); com o mesmo id, já é conhecida.
  */
-export function buildChunks(acc: PluggyAccount, txs: PluggyTransaction[], bills: PluggyBill[] = [], institution = 'Pluggy'): PluggyChunk[] {
+export function buildChunks(acc: PluggyAccount, txs: PluggyTransaction[], bills: PluggyBill[] = [], institution = 'Pluggy',
+  /** Última data entre TODAS as transações que o banco devolveu (inclusive as já trazidas antes). O saldo do Pluggy é o de agora:
+   *  só serve de conferência num lote que termina nessa data — num lote de período antigo ele não é o saldo daquele dia. */
+  latestDate?: ISODate | null): PluggyChunk[] {
   const kind = pluggyKind(acc);
-  const posted = txs.filter(t => !t.status || t.status === 'POSTED')
+  const posted = txs.filter(t => kind === 'CARD' || !isPendingTx(t))
     .sort((a, b) => (a.date === b.date ? (a.id < b.id ? -1 : 1) : a.date < b.date ? -1 : 1));
-  const hasPending = posted.length !== txs.length;
+  const hasPending = txs.some(isPendingTx);
   const dueOf = new Map(bills.map(b => [b.id, pluggyDate(b.dueDate)]));
   const totalOf = new Map(bills.map(b => [b.id, b.totalAmount ?? null]));
   const groups = new Map<string, PluggyTransaction[]>();
@@ -76,7 +90,8 @@ export function buildChunks(acc: PluggyAccount, txs: PluggyTransaction[], bills:
     const dueDate = bill ? dueOf.get(bill) ?? null : null;
     const total = bill ? totalOf.get(bill) : null;
     const period = periodOf(rows.filter(r => !r.error));
-    const balances = kind === 'ACCOUNT' && acc.balance != null && !hasPending && period.end
+    const current = !latestDate || (period.end != null && period.end >= latestDate);
+    const balances = kind === 'ACCOUNT' && acc.balance != null && !hasPending && period.end && current
       ? [{ date: period.end, balanceCents: cents(acc.balance) }] : [];
     out.push({
       dueDate,
@@ -85,7 +100,9 @@ export function buildChunks(acc: PluggyAccount, txs: PluggyTransaction[], bills:
         account: kind === 'ACCOUNT' ? { branch: null, number: acc.number ?? null } : undefined,
         card: kind === 'CARD' ? { title: acc.marketingName ?? acc.name, last4, dueDate, reportedTotalCents: total != null ? cents(total) : null, open: !bill } : undefined,
         period, balances, rows,
-        warnings: hasPending ? ['Há transações pendentes no banco; elas entram quando forem confirmadas.'] : [],
+        warnings: kind === 'CARD'
+          ? (list.some(isPendingTx) ? [`${list.filter(isPendingTx).length} compra(s) ainda pendente(s) no banco já entram na fatura; quando o banco confirmar, a versão confirmada é vinculada a ela(s), sem duplicar.`] : [])
+          : hasPending ? ['Há transações pendentes no banco; elas entram quando forem confirmadas.'] : [],
       },
     });
   }
@@ -98,7 +115,12 @@ export const pluggy: Importer = {
   partial: true,
   detect: () => 0,
   parse() { throw new Error('O Pluggy não lê arquivos.'); },
-  baseKey: r => (r.externalId ? `pluggy|${r.externalId}` : `pluggy|${r.date}|${r.amountCents}|${norm(r.description)}`),
+  baseKey: r => (r.externalId
+    ? `${pendingRow(r.raw) ? PENDING_KEY_PREFIX : 'pluggy'}|${r.externalId}`
+    : `pluggy|${r.date}|${r.amountCents}|${norm(r.description)}`),
+  // confirmada: pode ser a pendente trazida antes (pluggy-pend) → candidata a vínculo;
+  // pendente: nunca se vincula a outra transação do Pluggy (duas compras iguais em dias próximos são duas compras)
+  ownFamily: r => (pendingRow(r.raw) ? 'pluggy%' : 'pluggy|%'),
   groupKey: r => `pluggy-g|${coreDescription(r.description)}|${r.amountCents}|${r.installment?.total ?? 1}|${r.purchaseDate ?? ''}`,
   installmentKey: (r, k) => `pluggy-p|${coreDescription(r.description)}|${r.amountCents}|${k}/${r.installment?.total ?? 1}|${r.purchaseDate ?? ''}`,
 };
