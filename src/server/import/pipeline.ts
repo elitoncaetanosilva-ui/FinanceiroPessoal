@@ -224,7 +224,7 @@ export async function prepareBatch(ctx: Ctx, batchId: string) {
            and not exists (select 1 from import_rows ir join import_batches ib on ib.id=ir.batch_id where ir.matched_movement_id=movements.id and ir.batch_id<>$5 and ir.action='LINK' and ib.status='COMMITTED')
            and ($6::int is null or installment_number is not distinct from $6)
          order by abs(date - $3::date) limit 5`,
-        [holderId, cr.amountCents, cr.date, `${imp.baseKey(cr).split('|')[0]}|%`, batchId, cr.installment?.n ?? null]))
+        [holderId, cr.amountCents, cr.date, imp.ownFamily?.(cr) ?? `${imp.baseKey(cr).split('|')[0]}|%`, batchId, cr.installment?.n ?? null]))
         .find(x => !claimed.has(x.id));
       if (dup) { status = 'POSSIBLE_DUPLICATE'; action = 'LINK'; matched = dup.id; message = `Parece ser o lançamento “${dup.description}” (${dup.source === 'MANUAL' ? 'lançado à mão' : dup.source === 'SYSTEM' ? 'gerado pelo app' : 'já existente'}).`; }
     }

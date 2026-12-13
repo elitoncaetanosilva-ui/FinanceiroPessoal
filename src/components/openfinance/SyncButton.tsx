@@ -15,7 +15,8 @@ function reportLine(r: SyncAccountReport) {
   if (r.added) parts.push(`${r.added} nova(s)`);
   if (r.known) parts.push(`${r.known} já trazida(s) antes`);
   if (r.beforeWindow) parts.push(`${r.beforeWindow} antes de ${br(r.from)}`);
-  if (r.pending) parts.push(`${r.pending} pendente(s) no banco`);
+  if (r.pending) parts.push(r.kind === 'CARD' ? `${r.pending} ainda pendente(s) no banco (já incluída(s) na fatura)` : `${r.pending} pendente(s) no banco`);
+  if (r.vanished) parts.push(`${r.vanished} compra(s) pendente(s) trazida(s) antes não aparece(m) mais no banco — confira se foram canceladas`);
   return `${r.name}: ${parts.join(' · ')}.`;
 }
 

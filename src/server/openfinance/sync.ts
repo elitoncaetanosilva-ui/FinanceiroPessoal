@@ -13,7 +13,7 @@ import { norm } from '@/lib/text';
 import { audit } from '../domain/audit';
 import type { Ctx } from '../domain/types';
 import { DomainError } from '../domain/types';
-import { buildChunks, pluggy, pluggyDate, pluggyKind } from '../import/importers/pluggy';
+import { buildChunks, isPendingTx, PENDING_KEY_PREFIX, pluggy, pluggyDate, pluggyKind } from '../import/importers/pluggy';
 import { createBatchFromParsed } from '../import/pipeline';
 import type { PluggyAccount, PluggyBill, PluggyClient, PluggyItem, PluggyTransaction } from './pluggy-client';
 
@@ -205,6 +205,8 @@ export interface SyncAccountReport {
   beforeWindow: number;   // anteriores à data inicial
   added: number;          // novas, nos lotes criados agora
   first: ISODate | null; last: ISODate | null;   // datas extremas do que veio do Pluggy
+  /** Cartão: compras pendentes trazidas antes que o banco não devolve mais (canceladas, ou confirmadas com outro id ainda em revisão). */
+  vanished?: number;
 }
 export interface SyncResult { batches: string[]; newRows: number; report: SyncAccountReport[]; dataUpdatedAt?: string | null; error?: string }
 
@@ -245,25 +247,54 @@ export async function applyUpdates(ctx: Ctx, f: FetchedUpdates): Promise<SyncRes
     const dates = a.transactions.map(t => pluggyDate(t.date)).filter((d): d is ISODate => !!d).sort();
     const rep: SyncAccountReport = {
       name: link.name, kind: link.kind, from: a.from, fetched: a.transactions.length,
-      pending: fresh.filter(t => t.status && t.status !== 'POSTED').length,
+      pending: fresh.filter(isPendingTx).length,
       known: a.transactions.filter(t => known.has(t.id)).length,
       beforeWindow: a.transactions.filter(t => !known.has(t.id) && (pluggyDate(t.date) ?? '') < a.from).length,
       added: 0, first: dates[0] ?? null, last: dates[dates.length - 1] ?? null,
     };
     report.push(rep);
     const account = a.account ?? { id: link.external_id, type: link.kind === 'CARD' ? 'CREDIT' : 'BANK', name: link.name };
-    for (const chunk of buildChunks(account, fresh, a.bills, f.institution ?? 'Open Finance')) {
+    for (const chunk of buildChunks(account, fresh, a.bills, f.institution ?? 'Open Finance', dates[dates.length - 1] ?? null)) {
       const real = chunk.parsed.rows.filter(r => !r.error);
       if (!real.length) continue;
       const sha = createHash('sha256').update(real.map(r => r.externalId).sort().join(',')).digest('hex');
       const label = chunk.dueDate ? `fatura ${chunk.dueDate.slice(5, 7)}/${chunk.dueDate.slice(0, 4)}` : `até ${(chunk.parsed.period.end ?? '').split('-').reverse().join('/')}`;
       const id = await createBatchFromParsed(ctx, chunk.parsed, { name: `Open Finance · ${link.name} · ${label}`, sha256: sha, size: real.length },
         { accountId: link.account_id, cardId: link.card_id });
+      if (link.kind === 'CARD') await keepDistinctFromLivePending(ctx, id, ids);
       batches.push(id);
       newRows += real.length;
       rep.added += real.length;
     }
+    if (link.kind === 'CARD') {
+      const gone = await ctx.q.query<{ n: number }>(
+        `select count(*)::int as n from movements where user_id=$1 and card_id=$2 and deleted_at is null and status='REALIZED'
+           and dedup_key like $3 and date >= $4 and not (external_id = any($5::text[]))`,
+        [ctx.userId, link.card_id, `${PENDING_KEY_PREFIX}|%`, a.from, ids]);
+      if (gone[0]?.n) rep.vanished = gone[0].n;
+    }
   }
+  return finishSync(ctx, f, batches, newRows, report);
+}
+
+/**
+ * Uma compra confirmada só substitui uma pendente trazida antes se o banco não devolve mais a pendente
+ * (o id mudou ao confirmar). Pendente ainda viva = outra compra de mesmo valor em dia próximo → entra como nova.
+ */
+async function keepDistinctFromLivePending(ctx: Ctx, batchId: string, liveIds: string[]) {
+  const wrong = await ctx.q.query<{ id: string }>(
+    `update import_rows ir set status='NEW', action='IMPORT', matched_movement_id=null, message=null
+     from movements m
+     where ir.batch_id=$1 and ir.status='POSSIBLE_DUPLICATE' and m.id=ir.matched_movement_id
+       and m.dedup_key like $2 and m.external_id = any($3::text[])
+     returning ir.id`, [batchId, `${PENDING_KEY_PREFIX}|%`, liveIds]);
+  if (!wrong.length) return;
+  await ctx.q.query(
+    `update import_batches set stats = stats || jsonb_build_object('new', coalesce((stats->>'new')::int, 0) + $2::int,
+       'possible', greatest(coalesce((stats->>'possible')::int, 0) - $2::int, 0)) where id=$1`, [batchId, wrong.length]);
+}
+
+async function finishSync(ctx: Ctx, f: FetchedUpdates, batches: string[], newRows: number, report: SyncAccountReport[]): Promise<SyncResult> {
   const dataUpdatedAt = f.item?.lastUpdatedAt ?? null;
   await ctx.q.query('update of_items set status=coalesce($2, status), data_updated_at=coalesce($3::timestamptz, data_updated_at), last_sync_at=now(), last_error=null where id=$1',
     [f.ofItemId, f.item?.status ?? null, dataUpdatedAt]);

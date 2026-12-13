@@ -155,9 +155,9 @@ describe('Pluggy — sincronização', () => {
     const r = await sync(env, api.client, ofItemId);
     expect(r.error).toBeUndefined();
     expect(r.batches).toHaveLength(3);
-    expect(r.newRows).toBe(4 + 2 + 2);            // a pendente (c5) fica para depois
+    expect(r.newRows).toBe(4 + 2 + 3);            // no cartão a pendente (c5) já entra na fatura aberta
     const repCard = r.report.find(x => x.kind === 'CARD')!;
-    expect(repCard).toMatchObject({ fetched: 5, added: 4, pending: 1, known: 0, first: '2026-08-05', last: '2026-09-05' });
+    expect(repCard).toMatchObject({ fetched: 5, added: 5, pending: 1, known: 0, first: '2026-08-05', last: '2026-09-05' });
     expect(api.state.authCalls).toBe(1);          // reaproveita a apiKey
     expect(api.state.calls.filter(c => c.includes('/v2/transactions') && c.includes('after=')).length).toBeGreaterThan(0);   // seguiu o cursor
     expect(api.state.calls.some(c => c.includes('GET /transactions'))).toBe(false);                 // endpoint antigo (410) não é usado
@@ -175,9 +175,13 @@ describe('Pluggy — sincronização', () => {
     expect(fr.find(x => x.description === 'Pagamento recebido')!.row_kind).toBe('CARD_PAYMENT');
     expect(fechada.info.parsed.card?.reportedTotalCents).toBe(15000);
 
+    const aberta = batches.find(b => b.card_id === crd && b.statement_due_date !== '2026-09-17')!;
+    const ar = await batchRows(env.ctx, aberta.id);
+    expect(ar.find(x => x.description === 'UBER *TRIP')!.dedup_key).toBe('pluggy-pend|c5|1');
+
     for (const id of r.batches) await inTx(env, ctx => commitBatch(ctx, id));
     expect(await count(env, 'account_id=$1', [acc])).toBe(4);
-    expect(await count(env, `card_id=$1 and status='REALIZED' and amount_cents<0`, [crd])).toBe(3);   // restaurante, farmácia, parcela 1
+    expect(await count(env, `card_id=$1 and status='REALIZED' and amount_cents<0`, [crd])).toBe(4);   // restaurante, farmácia, parcela 1, uber (pendente)
     expect(await count(env, `card_id=$1 and status='PLANNED'`, [crd])).toBe(2);                     // parcelas 2 e 3 previstas
     const bal = (await accountBalances(env.ctx)).find(a => a.id === acc)!;
     expect(bal.balance_cents).toBe(100000 - 2000 - 1700 - 1700 + 300000);
@@ -194,12 +198,13 @@ describe('Pluggy — sincronização', () => {
     expect(repConta.known).toBe(repConta.fetched);   // "nada novo" explicado: tudo já tinha vindo
   });
 
-  it('só as transações novas entram; a pendente entra quando confirmada; "não importar" não volta', async () => {
+  it('só as transações novas entram; a pendente confirmada com o mesmo id não duplica; "não importar" não volta', async () => {
     api.state.txs.get('acc-1')!.push(tx('t5', '2026-09-06', 'PADARIA', -12.5), tx('t6', '2026-09-06', 'BANCA', -3));
     api.state.txs.get('card-1')!.find(t => t.id === 'c5')!.status = 'POSTED';
     api.state.accounts[0].balance = (api.state.accounts[0].balance ?? 0) - 15.5;
     const r = await sync(env, api.client, ofItemId);
-    expect(r.newRows).toBe(3);
+    expect(r.newRows).toBe(2);
+    expect(await count(env, `description='UBER *TRIP'`)).toBe(1);
     const rows = (await Promise.all(r.batches.map(id => batchRows(env.ctx, id)))).flat();
     const banca = rows.find(x => x.description === 'BANCA')!;
     await inTx(env, ctx => setRowDecision(ctx, banca.id, { action: 'SKIP' }));
@@ -207,6 +212,44 @@ describe('Pluggy — sincronização', () => {
     expect(await count(env, `description='BANCA'`)).toBe(0);
     const again = await sync(env, api.client, ofItemId);
     expect(again.batches).toHaveLength(0);        // a linha pulada não volta
+  });
+
+  it('cartão: pendente confirmada com outro id é vinculada; compra igual ainda pendente entra como nova', async () => {
+    const txs = api.state.txs.get('card-1')!;
+    txs.push(tx('p1', '2026-09-07', 'CAFE CENTRAL', 9.5, { status: 'PENDING' }));
+    let r = await sync(env, api.client, ofItemId);
+    expect(r.newRows).toBe(1);
+    for (const id of r.batches) await inTx(env, ctx => commitBatch(ctx, id));
+    const before = await count(env, 'card_id=$1', [crd]);
+
+    // o banco confirma p1 com outro id (p1 some) e aparece outra compra igual, ainda pendente (p2)
+    txs.splice(txs.findIndex(t => t.id === 'p1'), 1);
+    txs.push(tx('p1-ok', '2026-09-08', 'CAFE CENTRAL', 9.5), tx('p2', '2026-09-08', 'CAFE CENTRAL', 9.5, { status: 'PENDING' }));
+    r = await sync(env, api.client, ofItemId);
+    expect(r.report.find(x => x.kind === 'CARD')!.vanished).toBe(1);
+    const rows = (await Promise.all(r.batches.map(id => batchRows(env.ctx, id)))).flat();
+    expect(rows.find(x => x.external_id === 'p1-ok')).toMatchObject({ status: 'POSSIBLE_DUPLICATE', action: 'LINK' });
+    expect(rows.find(x => x.external_id === 'p2')).toMatchObject({ status: 'NEW', action: 'IMPORT' });
+    for (const id of r.batches) await inTx(env, ctx => commitBatch(ctx, id));
+    expect(await count(env, 'card_id=$1', [crd])).toBe(before + 1);   // só p2 é compra nova
+    expect(await count(env, `card_id=$1 and dedup_key='pluggy|p1-ok|1'`, [crd])).toBe(1);
+    const again = await sync(env, api.client, ofItemId);
+    expect(again.batches).toHaveLength(0);
+    expect(again.report.find(x => x.kind === 'CARD')!.vanished).toBeUndefined();
+  });
+
+  it('cartão: confirmada com outro id não substitui uma pendente que o banco ainda devolve', async () => {
+    const txs = api.state.txs.get('card-1')!;
+    txs.push(tx('q1', '2026-09-09', 'PADARIA SOL', 7, { status: 'PENDING' }));
+    let r = await sync(env, api.client, ofItemId);
+    for (const id of r.batches) await inTx(env, ctx => commitBatch(ctx, id));
+    const before = await count(env, 'card_id=$1', [crd]);
+    txs.push(tx('q2', '2026-09-10', 'PADARIA SOL', 7));   // outra compra igual, já confirmada; q1 continua pendente
+    r = await sync(env, api.client, ofItemId);
+    const [row] = (await Promise.all(r.batches.map(id => batchRows(env.ctx, id)))).flat();
+    expect(row).toMatchObject({ external_id: 'q2', status: 'NEW', action: 'IMPORT' });
+    for (const id of r.batches) await inTx(env, ctx => commitBatch(ctx, id));
+    expect(await count(env, 'card_id=$1', [crd])).toBe(before + 1);
   });
 
   it('salvar a data inicial de novo busca todo o histórico uma vez (o que já veio é ignorado)', async () => {
@@ -220,6 +263,8 @@ describe('Pluggy — sincronização', () => {
     expect(r2.newRows).toBe(1);
     const rep = r2.report.find(x => x.kind === 'ACCOUNT')!;
     expect(rep.from).toBe('2026-08-01');
+    // lote só com 10/08: o saldo do Pluggy é o de hoje, não o daquele dia → não vira conferência
+    expect((await getBatch(env.ctx, r2.batches[0])).info.parsed.balances).toEqual([]);
     for (const id of r2.batches) await inTx(env, ctx => commitBatch(ctx, id));
     const r3 = await sync(env, api.client, ofItemId);
     expect(r3.report.find(x => x.kind === 'ACCOUNT')!.from > '2026-08-01').toBe(true);   // volta ao incremental

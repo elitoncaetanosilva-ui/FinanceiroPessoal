@@ -114,8 +114,15 @@ cartão; senão, à mão) com a data inicial → **Sincronizar** → lotes em re
 - **Sinal**: conta usa o valor do Pluggy (negativo = saída); cartão inverte (Pluggy: positivo = compra). Crédito no cartão com descrição
   de pagamento ("Pagamento recebido"…) = pagamento de fatura; estornos não.
 - **Datas**: meia-noite UTC = data pura; qualquer outro horário vira o dia em São Paulo.
-- **Só transações POSTED**: pendentes mudam de id/valor e entram quando confirmadas. Com pendentes no período, o saldo do banco não é
-  usado como conferência (não bateria).
+- **Conta: só transações POSTED**: pendentes mudam de id/valor e entram quando confirmadas. Com pendentes no período, o saldo do banco
+  não é usado como conferência (não bateria).
+- **Cartão: pendentes entram** (no Itaú as compras da fatura aberta ficam pendentes até a fatura fechar; sem elas a fatura atual não
+  aparece). Chave `pluggy-pend|<id>|1`. Quando o banco confirma:
+  - com o **mesmo id** → já conhecida, não volta;
+  - com **outro id** → a confirmada cai em "possível duplicado" e é **vinculada** à pendente (a chave passa a `pluggy|…`), desde que a
+    pendente não seja mais devolvida pelo banco; se ainda for, são duas compras e a confirmada entra como nova;
+  - uma pendente nunca se vincula a outra transação do Pluggy (`Importer.ownFamily`).
+  - Pendente trazida antes que o banco não devolve mais aparece no relatório ("confira se foi cancelada"); o app não apaga sozinho.
 - **Chave**: `pluggy|<id da transação>|1`. Família própria (não `ext:`), para a camada "possível duplicado" achar o mesmo lançamento
   vindo antes por extrato/fatura/manual — ele é **vinculado**, não duplicado.
 - **Busca**: em janelas de um mês (cada pedido fica abaixo do limite de 500 por página do Pluggy; janela cheia sem cursor é dividida),

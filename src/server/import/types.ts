@@ -44,4 +44,9 @@ export interface Importer {
   groupKey?(row: CanonicalRow): string;
   /** Fonte incremental (API): cada lote traz só parte da fatura — não acusar linhas "sumidas". */
   partial?: boolean;
+  /**
+   * Padrão LIKE das chaves que a camada "possível duplicado" ignora para esta linha (lançamentos da mesma família).
+   * Padrão: `<prefixo da baseKey>|%`.
+   */
+  ownFamily?(row: CanonicalRow): string;
 }
