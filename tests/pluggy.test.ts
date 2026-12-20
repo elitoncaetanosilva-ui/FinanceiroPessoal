@@ -329,6 +329,41 @@ describe('Pluggy — sincronização', () => {
     await inTx(env, ctx => commitBatch(ctx, r2.batches[0]));
   });
 
+  it('rotina diária: compra pendente que volta confirmada com outro id é vinculada sozinha, sem duplicar', async () => {
+    const txs = api.state.txs.get('card-1')!;
+    txs.push(tx('w1', '2026-09-14', 'LIVRARIA LUZ', 33, { status: 'PENDING' }));
+    const f1 = await fetchUpdates(env.ctx, api.client, ofItemId);
+    const r1 = await inTx(env, ctx => applyUpdates(ctx, f1, { autoCommit: true }));
+    expect(r1.committed).toHaveLength(1);
+    const before = await count(env, 'card_id=$1', [crd]);
+    txs.splice(txs.findIndex(t => t.id === 'w1'), 1);
+    txs.push(tx('w1-ok', '2026-09-15', 'LIVRARIA LUZ', 33));
+    const f2 = await fetchUpdates(env.ctx, api.client, ofItemId);
+    const r2 = await inTx(env, ctx => applyUpdates(ctx, f2, { autoCommit: true }));
+    expect(r2.batches).toHaveLength(1);
+    expect(r2.committed).toEqual(r2.batches);
+    expect(await count(env, 'card_id=$1', [crd])).toBe(before);
+    expect(await count(env, `card_id=$1 and dedup_key='pluggy|w1-ok|1'`, [crd])).toBe(1);
+  });
+
+  it('Início avisa: lote esperando revisão e conexão sem sincronizar', async () => {
+    const { homeAlerts } = await import('@/server/domain/alerts');
+    await env.db.query(`update of_items set data_updated_at = now() where id=$1`, [ofItemId]);   // o Pluggy de teste devolve uma data fixa
+    let a = await homeAlerts(env.ctx);
+    expect(a).toEqual({ reviewBatches: 0, sync: [] });
+    api.state.txs.get('acc-1')!.push(tx('t10', '2026-09-20', 'QUALQUER', -46));
+    await env.db.query(`update of_items set last_sync_at = now() - interval '3 days' where id=$1`, [ofItemId]);
+    a = await homeAlerts(env.ctx);
+    expect(a.sync[0].message).toMatch(/não sincroniza/);
+    await env.db.query(`update of_items set last_sync_at = now(), data_updated_at = now() - interval '5 days' where id=$1`, [ofItemId]);
+    expect((await homeAlerts(env.ctx)).sync[0].message).toMatch(/Meu Pluggy/);
+    await env.db.query(`update of_items set data_updated_at = now() where id=$1`, [ofItemId]);
+    const r = await sync(env, api.client, ofItemId);   // "Sincronizar agora": fica em revisão
+    expect((await homeAlerts(env.ctx)).reviewBatches).toBe(r.batches.length);
+    for (const id of r.batches) await inTx(env, ctx => commitBatch(ctx, id));
+    expect((await homeAlerts(env.ctx)).reviewBatches).toBe(0);
+  });
+
   it('busca de histórico nunca é confirmada sozinha', async () => {
     const [it] = await listItems(env.ctx);
     const conta = it.accounts.find(a => a.external_id === 'acc-1')!;

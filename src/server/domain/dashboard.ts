@@ -1,4 +1,5 @@
 import { addMonths, monthEnd, monthStart, today as todayFn, type ISODate } from '@/lib/dates';
+import { homeAlerts } from './alerts';
 import { consolidated } from './balances';
 import { budgetView } from './budget';
 import { cardSummaries } from './cards';
@@ -11,13 +12,14 @@ export async function dashboardData(ctx: Ctx, month?: ISODate) {
   const today = todayFn();
   const m = monthStart(month ?? today);
   await autoRealizeInstallments(ctx, today);
-  const [cons, totals, budget, cards, pending, cash] = await Promise.all([
+  const [cons, totals, budget, cards, pending, cash, alerts] = await Promise.all([
     consolidated(ctx),
     categoryTotals(ctx, m, m),
     budgetView(ctx, m),
     cardSummaries(ctx),
     countPending(ctx),
     cashFlow(ctx, m, monthEnd(m)),
+    homeAlerts(ctx),
   ]);
   const financial = new Set(totals.filter(t => t.category_id).map(t => t.category_id!));
   const realized = summarize(totals, 'REALIZED', financial);
@@ -38,7 +40,7 @@ export async function dashboardData(ctx: Ctx, month?: ISODate) {
 
   const next = cards.flatMap(c => c.upcoming).reduce((s, x) => s + Math.max(0, x.remaining), 0);
   return {
-    month: m, today, cons, realized, planned, budget, cards, pending, cash, projection, commitment,
+    month: m, today, cons, realized, planned, budget, cards, pending, alerts, cash, projection, commitment,
     futureStatements: next,
     result: realized.income - realized.expense - realized.financingOut,
     resultProjected: realized.income + planned.income - realized.expense - planned.expense - realized.financingOut - planned.financingOut,

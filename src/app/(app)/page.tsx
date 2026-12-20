@@ -1,5 +1,5 @@
 import Link from 'next/link';
-import { ChevronRight, CircleAlert, Inbox } from 'lucide-react';
+import { ChevronRight, CircleAlert, Inbox, RefreshCwOff, Upload } from 'lucide-react';
 import { Badge, BudgetBar, Card, CardTitle, Money, cx } from '@/components/ui';
 import { MonthNav, monthParam } from '@/components/MonthNav';
 import { PrivacyToggle } from '@/components/Shell';
@@ -43,6 +43,22 @@ export default async function Home({ searchParams }: { searchParams: Promise<Rec
           {noData && <Link href="/contas/nova" className="rounded-xl bg-white/15 px-3 py-2 text-sm font-medium">+ Cadastrar primeira conta</Link>}
         </div>
       </section>
+
+      {d.alerts.sync.map(a => (
+        <Link key={a.itemId} href="/configuracoes/open-finance" className="flex items-center gap-3 rounded-2xl border border-danger/30 bg-danger-soft px-4 py-3 text-danger">
+          <RefreshCwOff size={20} />
+          <span className="flex-1 text-sm"><b>{a.name}:</b> {a.message}</span>
+          <ChevronRight size={18} />
+        </Link>
+      ))}
+
+      {d.alerts.reviewBatches > 0 && (
+        <Link href="/importacoes" className="flex items-center gap-3 rounded-2xl border border-warning/30 bg-warning-soft px-4 py-3 text-warning">
+          <Upload size={20} />
+          <span className="flex-1 font-medium">{d.alerts.reviewBatches} {d.alerts.reviewBatches === 1 ? 'importação espera' : 'importações esperam'} sua revisão em Importações</span>
+          <ChevronRight size={18} />
+        </Link>
+      )}
 
       {d.pending > 0 && (
         <Link href="/pendentes" className="flex items-center gap-3 rounded-2xl border border-warning/30 bg-warning-soft px-4 py-3 text-warning">

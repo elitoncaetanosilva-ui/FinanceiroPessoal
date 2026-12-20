@@ -487,7 +487,8 @@ export async function commitBatch(ctx: Ctx, batchId: string) {
 }
 
 /**
- * Um lote pode ser confirmado sem revisão quando não há decisão a tomar: nenhum possível duplicado, nenhum pagamento
+ * Um lote pode ser confirmado sem revisão quando não há decisão a tomar: nenhum possível duplicado (a não ser a
+ * pendente do Open Finance que voltou confirmada com outro id), nenhum pagamento
  * de fatura sem cartão e nenhuma linha que sumiu de uma importação anterior da mesma fatura. Sem categoria tudo bem:
  * vai para Pendentes.
  */
@@ -496,10 +497,12 @@ export async function canAutoCommit(ctx: Ctx, batchId: string): Promise<{ ok: bo
   if (b.status !== 'DRAFT') return { ok: false, reason: 'lote já processado' };
   if (!b.account_id && !b.card_id) return { ok: false, reason: 'sem conta ou cartão' };
   if (b.info.missing?.length) return { ok: false, reason: 'linhas sumiram de uma importação anterior' };
+  // vínculo com uma compra pendente do Open Finance que o banco deixou de devolver = a mesma compra, agora confirmada
+  // (as pendentes que o banco ainda devolve já foram desvinculadas na sincronização): não precisa de você
   const r = await ctx.q.query<{ possible: number; payment: number }>(
-    `select count(*) filter (where status='POSSIBLE_DUPLICATE')::int as possible,
-       count(*) filter (where row_kind='NORMAL' and message like '%indique o cartão%')::int as payment
-     from import_rows where batch_id=$1`, [batchId]);
+    `select count(*) filter (where ir.status='POSSIBLE_DUPLICATE' and not (ir.action='LINK' and coalesce(m.dedup_key, '') like 'pluggy-pend|%'))::int as possible,
+       count(*) filter (where ir.row_kind='NORMAL' and ir.message like '%indique o cartão%')::int as payment
+     from import_rows ir left join movements m on m.id=ir.matched_movement_id where ir.batch_id=$1`, [batchId]);
   if (r[0].possible) return { ok: false, reason: 'possível duplicado' };
   if (r[0].payment) return { ok: false, reason: 'pagamento de fatura sem cartão' };
   return { ok: true };
