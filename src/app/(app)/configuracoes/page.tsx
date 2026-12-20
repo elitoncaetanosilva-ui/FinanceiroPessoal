@@ -17,13 +17,8 @@ export default async function Configuracoes() {
         <ThemeSelect />
       </Card>
       <Card>
-        <CardTitle>Planilha CAIXA 2026</CardTitle>
-        <p className="mb-3 text-sm text-muted">Atualizou a planilha? Envie o arquivo: o app inclui só o que falta e preenche as categorias dos pendentes, com prévia antes de aplicar. Nunca duplica.</p>
-        <Link href="/configuracoes/planilha" className="text-primary">Sincronizar planilha ›</Link>
-      </Card>
-      <Card>
         <CardTitle>Open Finance (Pluggy)</CardTitle>
-        <p className="mb-3 text-sm text-muted">Conecte seus bancos e traga os lançamentos sem baixar arquivos, com a mesma revisão e deduplicação das importações.</p>
+        <p className="mb-3 text-sm text-muted">É por aqui que os lançamentos entram: a rotina diária traz o que o banco confirmou e confirma sozinha o que não precisa de revisão.</p>
         <Link href="/configuracoes/open-finance" className="text-primary">Conexões bancárias ›</Link>
       </Card>
       <Card>

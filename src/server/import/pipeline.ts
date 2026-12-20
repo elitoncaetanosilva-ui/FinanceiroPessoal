@@ -7,7 +7,8 @@
  *   1. chave por formato + índice de ocorrência na própria planilha (duas compras iguais no mesmo dia são 2 linhas);
  *      o banco tem índice único (portador + chave) — reimportar nunca duplica;
  *   2. previsto correspondente (parcela, recorrência) é REALIZADO em vez de criar outro;
- *   3. possível duplicado (lançamento manual ou de outro formato com mesmo valor e data próxima) → revisão, padrão "vincular".
+ *   3. possível duplicado (lançamento manual ou de outro formato com mesmo valor e data próxima) → revisão, padrão "vincular";
+ *   4. histórico migrado da planilha (mesmo valor na mesma fatura; na conta, data próxima ou mesmo mês) → idem.
  */
 import { createHash } from 'node:crypto';
 import { addDays, addMonths, diffDays, monthStart, type ISODate } from '@/lib/dates';
@@ -227,6 +228,20 @@ export async function prepareBatch(ctx: Ctx, batchId: string) {
         [holderId, cr.amountCents, cr.date, imp.ownFamily?.(cr) ?? `${imp.baseKey(cr).split('|')[0]}|%`, batchId, cr.installment?.n ?? null]))
         .find(x => !claimed.has(x.id));
       if (dup) { status = 'POSSIBLE_DUPLICATE'; action = 'LINK'; matched = dup.id; message = `Parece ser o lançamento “${dup.description}” (${dup.source === 'MANUAL' ? 'lançado à mão' : dup.source === 'SYSTEM' ? 'gerado pelo app' : 'já existente'}).`; }
+    }
+    // (d) histórico migrado da planilha: a data da planilha nem sempre é a da compra (muitas linhas estão no dia 1º do mês
+    //     e a descrição foi reescrita). No cartão vale a mesma fatura; na conta, até 7 dias ou o mesmo mês se a linha é do dia 1º.
+    if (status === 'NEW' && r.row_kind !== 'CARD_PAYMENT') {
+      const mig = (await ctx.q.query<{ id: string; description: string; amount_cents: number }>(
+        `select id, description, amount_cents from movements
+         where ${holderCol}=$1 and source='MIGRATION' and deleted_at is null and status <> 'CANCELLED'
+           and (amount_cents=$2 or ($3::boolean and abs(amount_cents - $2) <= least(100, abs($2) / 50)))
+           and ${statementId ? 'statement_id=$4' : `(abs(date - $4::date) <= 7 or (extract(day from date)=1 and date_trunc('month', date)=date_trunc('month', $4::date)))`}
+           and not exists (select 1 from import_rows ir join import_batches ib on ib.id=ir.batch_id where ir.matched_movement_id=movements.id and ir.batch_id<>$5 and ir.action='LINK' and ib.status='COMMITTED')
+         order by abs(amount_cents - $2), abs(date - $6::date) limit 20`,
+        [holderId, cr.amountCents, !!cr.installment, statementId ?? cr.date, batchId, cr.date]))
+        .find(x => !claimed.has(x.id));
+      if (mig) { status = 'POSSIBLE_DUPLICATE'; action = 'LINK'; matched = mig.id; message = `Já está no app pela planilha: “${mig.description}”.`; }
     }
     if (matched && action === 'LINK') claimed.add(matched);
 
@@ -469,6 +484,25 @@ export async function commitBatch(ctx: Ctx, batchId: string) {
   await ctx.q.query(`update import_batches set status='COMMITTED', committed_at=now(), stats=$2 where id=$1`, [batchId, JSON.stringify(stats)]);
   await audit(ctx, 'import_batch', batchId, 'COMMIT', null, created);
   return created;
+}
+
+/**
+ * Um lote pode ser confirmado sem revisão quando não há decisão a tomar: nenhum possível duplicado, nenhum pagamento
+ * de fatura sem cartão e nenhuma linha que sumiu de uma importação anterior da mesma fatura. Sem categoria tudo bem:
+ * vai para Pendentes.
+ */
+export async function canAutoCommit(ctx: Ctx, batchId: string): Promise<{ ok: boolean; reason?: string }> {
+  const b = await getBatch(ctx, batchId);
+  if (b.status !== 'DRAFT') return { ok: false, reason: 'lote já processado' };
+  if (!b.account_id && !b.card_id) return { ok: false, reason: 'sem conta ou cartão' };
+  if (b.info.missing?.length) return { ok: false, reason: 'linhas sumiram de uma importação anterior' };
+  const r = await ctx.q.query<{ possible: number; payment: number }>(
+    `select count(*) filter (where status='POSSIBLE_DUPLICATE')::int as possible,
+       count(*) filter (where row_kind='NORMAL' and message like '%indique o cartão%')::int as payment
+     from import_rows where batch_id=$1`, [batchId]);
+  if (r[0].possible) return { ok: false, reason: 'possível duplicado' };
+  if (r[0].payment) return { ok: false, reason: 'pagamento de fatura sem cartão' };
+  return { ok: true };
 }
 
 export async function discardBatch(ctx: Ctx, batchId: string) {

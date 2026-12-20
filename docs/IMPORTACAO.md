@@ -49,6 +49,10 @@ Em camadas, da mais forte para a mais fraca:
    (mesma conta, ±7 dias, valor na tolerância) → a linha **realiza** o previsto.
 4. **Possível duplicado**: mesmo portador, mesmo valor, data ±3 dias, vindo de **outra fonte** (lançamento manual, outro formato, lado criado pelo sistema)
    → linha marcada para revisão com padrão **"vincular ao existente"** (mantém a categoria que você já deu). Linhas do mesmo formato nunca caem aqui (a chave já resolve).
+   **Histórico migrado da planilha** (`source='MIGRATION'`) também cai aqui, com regra própria, porque a planilha guardava muitas
+   compras no dia 1º do mês e com a descrição reescrita: no cartão, mesmo valor **na mesma fatura** (parcelas aceitam até R$ 1,00 / 2%
+   de arredondamento); na conta, mesmo valor a ±7 dias, ou no mesmo mês se a linha migrada é do dia 1º. Uma parcela vinculada não projeta
+   as próximas (elas já vieram da planilha). Sem isso, trazer uma fatura antiga pelo Open Finance duplicava a fatura inteira.
 5. **Arquivo idêntico** (SHA-256) → aviso na prévia.
 
 Por que não só "conta + data + valor + descrição": falharia com duas compras iguais no mesmo dia (falso duplicado) e com o mesmo evento
@@ -144,57 +148,22 @@ cartão; senão, à mão) com a data inicial → **Sincronizar** → lotes em re
   que já existiam e estão "não sincronizar" continuam assim.
 - **Meu Pluggy**: itens do Meu Pluggy não aceitam `PATCH /items` (HTTP 400 "MeuPluggy item cant be updated"); a atualização com o
   banco é feita no próprio Meu Pluggy. A tela mostra quando os dados foram atualizados (`item.lastUpdatedAt`) e avisa se passou de 2 dias.
-- **Rotina diária**: com o Pluggy configurado, o cron sincroniza todas as conexões (lotes esperam revisão) e pede ao Pluggy dados novos
+- **Rotina diária**: com o Pluggy configurado, o cron sincroniza todas as conexões e pede ao Pluggy dados novos
   (`PATCH /items/{id}`) para a próxima rodada. Na tela, "Pedir atualização ao banco" faz o mesmo.
+- **Confirmação automática** (só na rotina diária, `applyUpdates(…, { autoCommit: true })`): o lote é confirmado sozinho quando
+  `canAutoCommit` não vê decisão a tomar — nenhum possível duplicado, nenhum pagamento de fatura sem cartão identificado e nenhuma
+  linha que sumiu de uma importação anterior da mesma fatura. Linhas sem categoria entram e vão para Pendentes. Busca de histórico
+  (data inicial salva de novo) e "Sincronizar agora" sempre ficam em revisão.
 - Endpoints usados (`pluggy-client.ts`): `POST /auth`, `GET/PATCH /items/{id}`, `GET /accounts?itemId`, `GET /v2/transactions?accountId&dateFrom&dateTo` (cursor: `next` → `after`; o antigo `GET /transactions` responde 410),
   `GET /bills?accountId`. Base em `PLUGGY_BASE_URL` (opcional, para testes).
 
-## Migração da planilha CAIXA 2026
+## Planilha CAIXA 2026 (desativada)
 
-`src/server/import/planilha.ts` (tela Configurações → Migrar planilha):
-
-- **CASH** → lançamentos na conta escolhida (valor positivo = saída); **CARTÃO** → lançamentos no cartão mapeado, na fatura do MÊS_VENC (faturas até o corte ficam "quitadas");
-- **CAIXA MENSAL**: REALIZADO das entradas → uma entrada por subcategoria/mês; PREVISTO → orçamento de todos os anos presentes (inclusive valores negativos);
-- **Corte**: conta até ago/26 e faturas que vencem até set/26 (padrão). Depois disso valem só os arquivos do banco — assim nada é importado duas vezes.
-- Chaves `mig|…` tornam a migração idempotente. Linhas sem descrição usam a subcategoria.
-- Verificado com o arquivo real: o REALIZADO de entradas e saídas de **jan a ago/26 bate no centavo** com a linha TOTAL do CAIXA MENSAL.
-
-## Sincronização com a planilha atualizada
-
-`src/server/import/planilha-sync.ts` (Configurações → Planilha CAIXA): o usuário continua lançando na planilha e envia o
-arquivo de novo. Prévia (`planSync`) e aplicação (`applySync`, numa transação):
-
-- Cada linha CASH/CARTÃO procura, no mesmo portador, um lançamento ainda não usado: chave `mig|…`/`plan|…`;
-  conta: mesmo valor e data a ±3 dias; cartão: mesma parcela n/N na fatura do mesmo mês de vencimento (parcelas aceitam
-  até R$ 1,00 de arredondamento — o banco ajusta centavos na última) ou compra à vista a ±3 dias.
-- **O arquivo do banco manda.** Linha sem correspondência dentro do período já coberto por extrato/fatura importados
-  (até a última data importada naquele portador; no cartão, só compras à vista definem a data) é **ignorada** e listada
-  à parte. Só entra o que é posterior ao último arquivo do banco.
-- Lançamentos pendentes que casam com uma linha classificada recebem a subcategoria da planilha.
-- Linhas novas: chave `plan|sha1(conteúdo + ocorrência)` — reenviar o arquivo não duplica, mesmo com linhas inseridas no meio.
-  Cartão: entram na fatura do mês de vencimento da planilha; parcelas futuras ficam previstas.
-- Saldo do banco opcional (data + valor): a prévia mostra o saldo calculado depois de aplicar e, ao aplicar, ele fica
-  registrado como conferência manual da conta (também dá para informar em Contas → conta → Conferência com o banco).
-- Verificado com o arquivo real (`tests/sync.test.ts`): após extrato até 23/09 e faturas, entram 14 linhas da conta
-  (24/09 a 07/10) e 7 do cartão; o saldo calculado em 30/09 bate com o do banco (R$ 108,51); reenviar = 0 novos.
-
-## Receitas mensais informadas
-
-`src/server/domain/incomes.ts` (`reconcileIncomes`) concilia uma tabela de receitas realizadas por mês/subcategoria
-(a de entradas do CAIXA MENSAL) com o app, sem duplicar:
-
-1. receita que já está no app (parte de rateio com a subcategoria, competência no mês e mesmo valor) é mantida;
-   histórico migrado no dia 1º passa para o **primeiro dia útil** do mês (`firstBusinessDay`, feriados bancários nacionais);
-2. senão, um crédito do extrato no mês, pendente ou classificado como entrada, com valor igual a uma receita ou à soma
-   de várias, é classificado/rateado (ex.: TED de 03/09 = Salário + Rescisão);
-3. o que sobra é lançado na data real informada (ex.: achada num extrato) ou no **primeiro dia útil**:
-   antes do saldo inicial, na conta principal (histórico, sem efeito no saldo); em mês com extrato importado, na conta
-   **"Outras contas"** (o dinheiro não passou pela conta principal, que continua conferindo com o banco); em mês sem
-   extrato, na conta principal — quando o extrato vier, a importação reconhece o lançamento (mesmo valor, até 3 dias)
-   como possível duplicado e liga os dois. Receitas com a mesma data e referência viram um lançamento com rateio.
-
-Aplicação pontual em produção: variável `INCOMES_JSON` no build (ver `scripts/ops-from-env.ts`; os valores nunca
-vão para o git). O log do build mostra só contagens. Depois do deploy, apague a variável.
+A planilha foi a fonte de dados até out/2026: a migração (`planilha.ts`) e a sincronização (`planilha-sync.ts`, tela e
+variável `CAIXA_SYNC_B64` no build) trouxeram o histórico de jan a out/26, com chaves `mig|…`/`plan|…` e `source='MIGRATION'`.
+Em dez/2026 o usuário decidiu usar **só o Open Finance**: o código da planilha e a conciliação de receitas informadas
+(`incomes.ts`, `INCOMES_JSON`) foram removidos; o histórico migrado continua no app, e a camada 4 da deduplicação impede que o
+Open Finance o duplique. Arquivos do banco (.xls/.csv/.ofx) continuam aceitos como reserva (ex.: Nubank fora do Pluggy).
 
 ## Fechamento dos meses pelo controle manual
 
@@ -203,4 +172,4 @@ vencimento (saldo final = inicial + entradas − saídas, compras do cartão no 
 faturas "quitadas à mão", sem o débito na conta. O fechamento ajusta o saldo inicial informado, lança o **pagamento de
 cada fatura vencida** pela conta (no vencimento ou na data/descrição reais do extrato, para a importação futura
 reconhecer) e registra o saldo final de cada mês como conferência. Verificado com os arquivos reais
-(`tests/sync.test.ts`): jan a set/26 fecham no centavo com o controle manual. Aplicação pontual: `CLOSE_JSON`.
+(teste com os arquivos reais, removido junto com a planilha): jan a set/26 fecharam no centavo com o controle manual. Aplicação pontual: `CLOSE_JSON`.

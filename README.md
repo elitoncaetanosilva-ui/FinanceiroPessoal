@@ -43,10 +43,10 @@ Arquivos financeiros reais para testes ficam em `tests/fixtures/real/` — **a p
 ## Primeiro uso (produção)
 
 1. Entrar com o e-mail e a senha iniciais (variáveis `ADMIN_EMAIL`/`ADMIN_PASSWORD`) e **trocar a senha** em Configurações.
-2. **Importações → escolher o extrato** do banco. Se a conta ainda não existir, use “Cadastrar esta conta com os dados do arquivo”
-   (agência, conta e saldo anterior vêm preenchidos). Confira a prévia e confirme.
-3. Importar a **fatura** de cada cartão (o cadastro do cartão também pode ser feito a partir do arquivo — informe o dia de fechamento e o limite).
-4. **Configurações → Planilha CAIXA** (opcional): migração inicial (histórico até o corte, entradas e orçamentos 2026/2027) e, depois, sincronização da planilha atualizada (só entra o que falta).
+2. Cadastrar as contas e os cartões e conectar os bancos em **Configurações → Open Finance (Pluggy)**: é a fonte dos lançamentos.
+   A rotina diária traz o que o banco confirmou e confirma sozinha o lote sem decisão a tomar; o resto espera em Importações.
+3. Arquivos do banco (extrato/fatura .xls, .csv, .ofx) em **Importações** ficam como reserva — ex.: banco que ainda não está no Pluggy.
+4. (A planilha CAIXA 2026 foi a fonte até out/2026; a sincronização com ela foi removida — ver `docs/IMPORTACAO.md`.)
 5. **Pendentes**: classificar o que o app não reconheceu com segurança. Marque “aplicar a semelhantes” para ele aprender.
 6. Cadastrar **recorrências** (salário, aluguel, escola…) para o Previsto e a projeção de caixa.
 
@@ -61,6 +61,7 @@ src/app/api/           exportação e cron diário
 src/components/        UI (mobile first; tabela no notebook, cards no celular)
 src/lib/               utilitários puros: dinheiro em centavos, datas sem fuso, texto, ciclo do cartão
 src/server/domain/     regras financeiras (lançamentos, rateio, cartões, orçamento, projeção, classificação…)
-src/server/import/     pipeline de importação + um importador por formato + migração da planilha
+src/server/import/     pipeline de importação + um importador por formato (inclui Open Finance)
+src/server/openfinance/ conexões Pluggy e sincronização
 tests/                 Vitest (domínio e importação) e Playwright (fluxo e capturas)
 ```
