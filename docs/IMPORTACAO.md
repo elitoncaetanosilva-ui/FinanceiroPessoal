@@ -154,6 +154,10 @@ cartão; senão, à mão) com a data inicial → **Sincronizar** → lotes em re
   `canAutoCommit` não vê decisão a tomar — nenhum possível duplicado, nenhum pagamento de fatura sem cartão identificado e nenhuma
   linha que sumiu de uma importação anterior da mesma fatura. Linhas sem categoria entram e vão para Pendentes. Busca de histórico
   (data inicial salva de novo) e "Sincronizar agora" sempre ficam em revisão.
+  A compra do cartão que entrou pendente e volta confirmada com outro id (a pendente sumiu do banco) é vinculada sem revisão.
+- **Avisos no Início** (`domain/alerts.ts`): importações esperando revisão; conexão com erro; rotina diária sem sincronizar há
+  mais de 36 h; dados do banco no Pluggy com mais de 72 h (o Meu Pluggy não atualizou ou o consentimento venceu — renovar em
+  my.pluggy.ai). Junto com "N lançamentos para classificar", é o que o app pede de você.
 - Endpoints usados (`pluggy-client.ts`): `POST /auth`, `GET/PATCH /items/{id}`, `GET /accounts?itemId`, `GET /v2/transactions?accountId&dateFrom&dateTo` (cursor: `next` → `after`; o antigo `GET /transactions` responde 410),
   `GET /bills?accountId`. Base em `PLUGGY_BASE_URL` (opcional, para testes).
 
