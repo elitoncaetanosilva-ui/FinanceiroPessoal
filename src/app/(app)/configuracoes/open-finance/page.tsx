@@ -25,7 +25,7 @@ export default async function OpenFinance() {
   return (
     <div className="max-w-2xl space-y-4">
       <PageHeader title="Open Finance (Pluggy)" back="/configuracoes"
-        subtitle="Traz os lançamentos do banco sem arquivo. Tudo passa pela mesma revisão das importações: nada entra sem você confirmar e nada duplica." />
+        subtitle="Traz os lançamentos do banco sem arquivo, pela mesma deduplicação das importações: nada duplica." />
 
       {!configured && (
         <Card>
@@ -106,11 +106,11 @@ export default async function OpenFinance() {
       <Card>
         <CardTitle>Como funciona</CardTitle>
         <ul className="space-y-1 text-sm text-muted">
-          <li>• Cada sincronização cria lotes em <b>Importações</b> (um por conta; no cartão, um por fatura) para você revisar e confirmar.</li>
+          <li>• Cada sincronização cria lotes em <b>Importações</b> (um por conta; no cartão, um por fatura).</li>
           <li>• Só entram transações confirmadas pelo banco; as pendentes chegam numa próxima sincronização.</li>
-          <li>• O que já veio por extrato/fatura aparece como “possível duplicado” e é vinculado, não duplicado.</li>
+          <li>• O que já veio por extrato, fatura ou pela planilha antiga aparece como “possível duplicado” e é vinculado, não duplicado.</li>
           <li>• O que você marcar “não importar” não volta. Desfazer o lote permite trazer de novo.</li>
-          <li>• A rotina diária também sincroniza sozinha e deixa os lotes esperando revisão.</li>
+          <li>• A rotina diária sincroniza e <b>confirma sozinha</b> os lotes sem decisão a tomar; sem categoria, o lançamento vai para Pendentes. Fica para você revisar só o lote com possível duplicado, pagamento de fatura sem cartão ou busca de histórico (“Sincronizar agora” também deixa para revisar).</li>
         </ul>
       </Card>
     </div>

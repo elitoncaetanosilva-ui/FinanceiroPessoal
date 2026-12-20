@@ -2,7 +2,7 @@
  * Fluxo real da seção 48 no navegador (celular 390px):
  *   login → importar extrato (cadastrar conta pelo arquivo) → usar saldo do arquivo → confirmar
  *   → importar fatura Itaú (cadastrar cartão) → importar Nubank → classificar pendentes
- *   → migrar planilha → movimentos → cartão → orçamento → dashboard; depois as mesmas telas no notebook.
+ *   → movimentos → cartão → orçamento → dashboard; depois as mesmas telas no notebook.
  * Usa os arquivos de tests/fixtures/real/ (fora do git). Uso: npx tsx tests/e2e/flow.ts
  */
 import { chromium, type Page } from 'playwright';
@@ -102,16 +102,6 @@ async function confirmImport(page: Page) {
   await page.getByRole('button', { name: /Agrupados/ }).click();
   await snap(page, 'pendentes-agrupados');
 
-  if (fs.existsSync(path.join(REAL, 'CAIXA_2026.xlsx'))) {
-    console.log('7. migrar planilha');
-    await page.goto(BASE + '/configuracoes/planilha');
-    await page.setInputFiles('input[type=file]', path.join(REAL, 'CAIXA_2026.xlsx'));
-    await Promise.all([page.waitForURL(/lote=/, { timeout: 60000 }), page.getByRole('button', { name: 'Ler planilha' }).click()]);
-    await snap(page, 'planilha-previa');
-    await page.getByRole('button', { name: 'Aplicar migração' }).click();
-    await page.getByText(/Migração concluída/).first().waitFor({ timeout: 120000 });
-    await snap(page, 'planilha-aplicada');
-  }
 
   }
   console.log('8. telas principais (celular)');

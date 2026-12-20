@@ -14,7 +14,7 @@ import { audit } from '../domain/audit';
 import type { Ctx } from '../domain/types';
 import { DomainError } from '../domain/types';
 import { buildChunks, isPendingTx, PENDING_KEY_PREFIX, pluggy, pluggyDate, pluggyKind } from '../import/importers/pluggy';
-import { createBatchFromParsed } from '../import/pipeline';
+import { canAutoCommit, commitBatch, createBatchFromParsed } from '../import/pipeline';
 import type { PluggyAccount, PluggyBill, PluggyClient, PluggyItem, PluggyTransaction } from './pluggy-client';
 
 /** Janela de sobreposição em relação ao último lote: o banco às vezes confirma transações com atraso. */
@@ -222,14 +222,21 @@ export interface SyncAccountReport {
   /** Cartão: compras pendentes trazidas antes que o banco não devolve mais (canceladas, ou confirmadas com outro id ainda em revisão). */
   vanished?: number;
 }
-export interface SyncResult { batches: string[]; newRows: number; report: SyncAccountReport[]; dataUpdatedAt?: string | null; error?: string }
+export interface SyncResult {
+  batches: string[]; newRows: number; report: SyncAccountReport[]; dataUpdatedAt?: string | null; error?: string;
+  /** com `autoCommit`: lotes confirmados sozinhos (os demais ficam em revisão) */
+  committed?: string[];
+}
 
 /**
  * Grava o que veio do Pluggy como lotes em revisão (um por conta; no cartão, um por fatura).
  * Linhas já trazidas antes (lote confirmado ou ainda em revisão) ficam de fora — inclusive as que você
  * decidiu "não importar": elas não voltam a cada sincronização. Desfazer um lote permite trazê-las de novo.
+ *
+ * `autoCommit` (rotina diária): confirma sozinho o lote que não tem decisão a tomar (`canAutoCommit`). Busca de
+ * histórico (data inicial salva de novo) nunca é confirmada sozinha: fica em revisão.
  */
-export async function applyUpdates(ctx: Ctx, f: FetchedUpdates): Promise<SyncResult> {
+export async function applyUpdates(ctx: Ctx, f: FetchedUpdates, opts: { autoCommit?: boolean } = {}): Promise<SyncResult> {
   const own = await ctx.q.query('select 1 from of_items where id=$1 and user_id=$2', [f.ofItemId, ctx.userId]);
   if (!own[0]) throw new DomainError('Conexão não encontrada.');
   if (f.error) {
@@ -239,6 +246,7 @@ export async function applyUpdates(ctx: Ctx, f: FetchedUpdates): Promise<SyncRes
   // contas que apareceram na conexão depois de ela ser criada passam a aparecer na tela (e as que casarem, já ligadas)
   if (f.remote) await upsertAccounts(ctx, f.ofItemId, f.remote, f.institution, true);
   const batches: string[] = [];
+  const committed: string[] = [];
   const report: SyncAccountReport[] = [];
   let newRows = 0;
   for (const a of f.accounts) {
@@ -279,6 +287,10 @@ export async function applyUpdates(ctx: Ctx, f: FetchedUpdates): Promise<SyncRes
         { accountId: link.account_id, cardId: link.card_id });
       if (link.kind === 'CARD') await keepDistinctFromLivePending(ctx, id, ids);
       batches.push(id);
+      if (opts.autoCommit && !link.backfill && (await canAutoCommit(ctx, id)).ok) {
+        await commitBatch(ctx, id);
+        committed.push(id);
+      }
       newRows += real.length;
       rep.added += real.length;
     }
@@ -290,7 +302,7 @@ export async function applyUpdates(ctx: Ctx, f: FetchedUpdates): Promise<SyncRes
       if (gone[0]?.n) rep.vanished = gone[0].n;
     }
   }
-  return finishSync(ctx, f, batches, newRows, report);
+  return { ...(await finishSync(ctx, f, batches, newRows, report)), ...(opts.autoCommit ? { committed } : {}) };
 }
 
 /**

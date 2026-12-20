@@ -14,7 +14,7 @@ const ITEMS = [
   { href: '/analises', label: 'Análises', desc: 'Gráficos e tendências', icon: ChartLine },
   { href: '/recorrencias', label: 'Recorrências', desc: 'Salário, aluguel, assinaturas', icon: Repeat },
   { href: '/cadastros', label: 'Cadastros', desc: 'Categorias, regras, bancos', icon: FolderTree },
-  { href: '/configuracoes', label: 'Configurações', desc: 'Senha, dados, planilha', icon: Settings },
+  { href: '/configuracoes', label: 'Configurações', desc: 'Senha, dados, Open Finance', icon: Settings },
 ];
 
 export default function Mais() {

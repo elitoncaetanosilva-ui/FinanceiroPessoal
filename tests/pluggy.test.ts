@@ -306,11 +306,98 @@ describe('Pluggy — sincronização', () => {
     expect(again.accounts.find(a => a.external_id === 'nu-acc')!.account_id).toBeNull();
   });
 
+  it('rotina diária: confirma sozinha o lote sem decisão; o com possível duplicado fica em revisão', async () => {
+    const before = await count(env, 'account_id=$1', [acc]);
+    api.state.txs.get('acc-1')!.push(tx('t8', '2026-09-12', 'FARMACIA POPULAR', -22));
+    const f1 = await fetchUpdates(env.ctx, api.client, ofItemId);
+    const r1 = await inTx(env, ctx => applyUpdates(ctx, f1, { autoCommit: true }));
+    expect(r1.committed).toHaveLength(1);
+    expect((await getBatch(env.ctx, r1.committed![0])).status).toBe('COMMITTED');
+    expect(await count(env, 'account_id=$1', [acc])).toBe(before + 1);
+
+    // lançamento à mão de mesmo valor e data → possível duplicado → não confirma sozinho
+    await env.db.query(
+      `with m as (insert into movements(user_id, account_id, amount_cents, date, competence, description, normalized_description, status, source, paid_date)
+         values ($1,$2,-4500,'2026-09-13','2026-09-01','Mercado à mão','MERCADO A MAO','REALIZED','MANUAL','2026-09-13') returning id)
+       insert into movement_splits(user_id, movement_id, amount_cents) select $1, id, -4500 from m`, [env.userId, acc]);
+    api.state.txs.get('acc-1')!.push(tx('t9', '2026-09-13', 'SUPER BOM', -45));
+    const f2 = await fetchUpdates(env.ctx, api.client, ofItemId);
+    const r2 = await inTx(env, ctx => applyUpdates(ctx, f2, { autoCommit: true }));
+    expect(r2.batches).toHaveLength(1);
+    expect(r2.committed).toEqual([]);
+    expect((await getBatch(env.ctx, r2.batches[0])).status).toBe('DRAFT');
+    await inTx(env, ctx => commitBatch(ctx, r2.batches[0]));
+  });
+
+  it('busca de histórico nunca é confirmada sozinha', async () => {
+    const [it] = await listItems(env.ctx);
+    const conta = it.accounts.find(a => a.external_id === 'acc-1')!;
+    api.state.txs.get('acc-1')!.push(tx('t-old', '2026-08-12', 'ANTIGA', -2));
+    await inTx(env, ctx => linkAccount(ctx, conta.id, { accountId: acc }, '2026-08-01'));
+    const f = await fetchUpdates(env.ctx, api.client, ofItemId);
+    const r = await inTx(env, ctx => applyUpdates(ctx, f, { autoCommit: true }));
+    expect(r.newRows).toBe(1);
+    expect(r.committed).toEqual([]);
+    for (const id of r.batches) await inTx(env, ctx => commitBatch(ctx, id));
+  });
+
   it('erro do Pluggy fica registrado na conexão, sem quebrar', async () => {
     const client = new PluggyClient({ clientId: 'id', clientSecret: 'errado', fetch: api.fetch });
     const r = await sync(env, client, ofItemId);
     expect(r.error).toMatch(/credenciais/);
     const [it] = await listItems(env.ctx);
     expect(it.last_error).toMatch(/credenciais/);
+  });
+});
+
+describe('Pluggy — histórico migrado da planilha', () => {
+  it('fatura antiga trazida pelo banco não duplica o que veio da planilha (data do dia 1º, descrição diferente)', async () => {
+    const env = await setup();
+    const crd = await card(env, 'Itaú Black', 30, 7);
+    const api = fakePluggy();
+    api.state.accounts = [{ id: 'card-9', type: 'CREDIT', subtype: 'CREDIT_CARD', name: 'Itau Black', number: '5850', balance: 0 }];
+    const bill = { creditCardMetadata: { billId: 'b3' } };
+    api.state.txs.set('card-9', [
+      tx('m1', '2026-02-05', 'BotequimSpLtdaSAO PAULOBRA', 1693.47, bill),
+      tx('m2', '2026-02-14', 'VIA ECONOMIA ATACADICAXIAS DO SULBRA', 432.07, bill),
+      tx('m3', '2026-01-06', 'Azul SegurosSAO PA02/10', 152.07, { creditCardMetadata: { billId: 'b3', installmentNumber: 2, totalInstallments: 10, purchaseDate: '2026-01-06T03:00:00.000Z' } }),
+      tx('m4', '2026-02-20', 'LOJA NOVA', 10, bill),
+    ]);
+    api.state.bills.set('card-9', [{ id: 'b3', dueDate: '2026-03-09T00:00:00.000Z', totalAmount: 2287.61 }]);
+
+    // o que a migração da planilha gravou: fatura de março, tudo no dia 1º, descrições da planilha
+    const { ensureStatement } = await import('@/server/domain/statements');
+    const c = { id: crd, closing_day: 30, due_day: 7 };
+    const mar = await inTx(env, ctx => ensureStatement(ctx, c, '2026-03-01'));
+    const abr = await inTx(env, ctx => ensureStatement(ctx, c, '2026-04-01'));
+    const mig = async (st: string, comp: string, desc: string, cents: number, n: number) => env.db.query(
+      `with m as (insert into movements(user_id, card_id, statement_id, amount_cents, date, competence, description, normalized_description, status, source, dedup_key)
+         values ($1,$2,$3,$4,$5,$5,$6,upper($6),'REALIZED','MIGRATION',$7) returning id)
+       insert into movement_splits(user_id, movement_id, amount_cents) select $1, id, $4 from m`,
+      [env.userId, crd, st, cents, comp, desc, `mig|card|${n}`]);
+    await mig(mar.id, '2026-03-01', 'VIAGEM', -169347, 1);
+    await mig(mar.id, '2026-03-01', 'VIA ECONOMIA ATACADICAXIAS DO SULBRA', -43207, 2);
+    await mig(mar.id, '2026-03-01', 'Azul Seguros 02/10', -15208, 3);   // planilha arredondou 1 centavo
+    await mig(abr.id, '2026-04-01', 'Azul Seguros 03/10', -15207, 4);
+
+    const ofItemId = await inTx(env, async ctx => saveItem(ctx, await fetchItem(api.client, ITEM)));
+    const [it] = await listItems(env.ctx);
+    await inTx(env, ctx => linkAccount(ctx, it.accounts[0].id, { cardId: crd }, '2026-01-01'));
+    const f = await fetchUpdates(env.ctx, api.client, ofItemId);
+    const r = await inTx(env, ctx => applyUpdates(ctx, f, { autoCommit: true }));
+    expect(r.committed).toEqual([]);   // busca de histórico: sempre revisão
+    const rows = (await Promise.all(r.batches.map(id => batchRows(env.ctx, id)))).flat();
+    for (const id of ['m1', 'm2', 'm3']) {
+      expect(rows.find(x => x.external_id === id)).toMatchObject({ status: 'POSSIBLE_DUPLICATE', action: 'LINK' });
+      expect(rows.find(x => x.external_id === id)!.message).toMatch(/planilha/);
+    }
+    expect(rows.find(x => x.external_id === 'm4')).toMatchObject({ status: 'NEW', action: 'IMPORT' });
+
+    for (const id of r.batches) await inTx(env, ctx => commitBatch(ctx, id));
+    expect(await count(env, 'card_id=$1', [crd])).toBe(4 + 1);            // só a compra nova entrou
+    expect(await count(env, `card_id=$1 and source='INSTALLMENT'`, [crd])).toBe(0);   // parcela vinculada não projeta as próximas
+    expect(await count(env, `card_id=$1 and statement_id=$2 and amount_cents=-15207`, [crd, mar.id])).toBe(1);   // valor do banco
+    const again = await fetchUpdates(env.ctx, api.client, ofItemId);
+    expect((await inTx(env, ctx => applyUpdates(ctx, again))).batches).toHaveLength(0);
   });
 });
